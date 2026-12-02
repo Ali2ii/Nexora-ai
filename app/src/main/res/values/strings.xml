@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">Nexora AI</string>
+    <string name="app_tagline">Your Phone. Your AI. Your Control.</string>
+
+    <!-- Navigation -->
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_models">Models</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_documents">Docs</string>
+    <string name="nav_server">Server</string>
+    <string name="nav_performance">Perf</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Common -->
+    <string name="metric_unavailable">Unavailable</string>
+    <string name="status_idle">Idle</string>
+    <string name="status_running">Running</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="status_ready">Ready</string>
+    <string name="status_loading">Loading</string>
+
+    <!-- Notification -->
+    <string name="server_notification_channel_name">Local AI Server</string>
+    <string name="server_notification_channel_desc">Active local inference HTTP/SSE server status</string>
+    <string name="server_notification_title">Nexora AI Local Server Active</string>
+    <string name="server_notification_stop">Stop Server</string>
+</resources>

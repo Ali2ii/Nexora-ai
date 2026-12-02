@@ -1,0 +1,132 @@
+package com.example.nexora
+
+import com.example.nexora.documents.DocumentExtractor
+import com.example.nexora.inference.BackendRegistry
+import com.example.nexora.inference.GgmlTensorType
+import com.example.nexora.inference.GgufMetadata
+import com.example.nexora.inference.GgufParser
+import com.example.nexora.inference.GgufTensorInfo
+import com.example.nexora.security.KeystoreCrypto
+import com.example.nexora.server.QrMatrixGenerator
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class NexoraCoreLogicTest {
+
+    @Test
+    fun `document extractor preserves form-feed page numbers in plain text`() {
+        val file = File.createTempFile("nexora_doc_", ".txt")
+        try {
+            file.writeText("Dimensity 8300 Ultra ARM64 notes\u000CMali-G615 Vulkan compute details")
+            val res = DocumentExtractor.extract(file, "text/plain").getOrThrow()
+            assertEquals(2, res.totalPageCount)
+            assertEquals(1, res.pages[0].pageNumber)
+            assertTrue(res.pages[0].text.contains("Dimensity"))
+            assertEquals(2, res.pages[1].pageNumber)
+            assertTrue(res.pages[1].text.contains("Mali-G615"))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `document extractor extracts selectable text from minimal PDF stream`() {
+        val file = File.createTempFile("nexora_pdf_", ".pdf")
+        try {
+            val minimalPdf = "%PDF-1.4\n1 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf (Nexora Local PDF Text) Tj ET\nendstream\nendobj\n%%EOF"
+            file.writeBytes(minimalPdf.toByteArray(Charsets.ISO_8859_1))
+            val res = DocumentExtractor.extract(file, "application/pdf").getOrThrow()
+            assertEquals(1, res.pages.size)
+            assertTrue(res.pages[0].text.contains("Nexora Local PDF Text"))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `document extractor honestly reports scanned image-only PDF without faking OCR`() {
+        val file = File.createTempFile("nexora_scanned_", ".pdf")
+        try {
+            val emptyPdf = "%PDF-1.4\n1 0 obj\n<< /Length 10 >>\nstream\n0 0 100 re\nendstream\nendobj\n%%EOF"
+            file.writeBytes(emptyPdf.toByteArray(Charsets.ISO_8859_1))
+            val res = DocumentExtractor.extract(file, "application/pdf").getOrThrow()
+            assertTrue(res.pages.isEmpty())
+            assertNotNull(res.warning)
+            assertTrue(res.warning!!.contains("OCR", ignoreCase = true))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun `backend registry honestly reports GPU and NPU adapters unavailable without simulation`() {
+        val registry = BackendRegistry()
+        val all = registry.allRuntimeInfos()
+        val cpu = all.first { it.engineId == "CPU_KOTLIN" }
+        val vulkan = all.first { it.engineId == "LLAMACPP_VULKAN" }
+        val openCl = all.first { it.engineId == "MLC_OPENCL" }
+        val npu = all.first { it.engineId == "MEDIATEK_NPU" }
+
+        assertTrue(cpu.isAvailable)
+        assertFalse(vulkan.isAvailable)
+        assertFalse(openCl.isAvailable)
+        assertFalse(npu.isAvailable)
+        assertTrue(registry.selectEngine("MEDIATEK_NPU").isFailure)
+    }
+
+    @Test
+    fun `compatibility checker flags Q4_K_M as requiring native llama cpp`() {
+        val meta = GgufMetadata(
+            version = 3,
+            tensorCount = 2,
+            kvCount = 10,
+            architecture = "qwen2",
+            modelName = "Qwen2.5-1.5B",
+            quantizationLabel = "Q4_K_M",
+            contextLength = 32768,
+            embeddingLength = 1536,
+            blockCount = 28,
+            feedForwardLength = 8960,
+            headCount = 12,
+            headCountKv = 2,
+            rmsNormEps = 1e-6f,
+            ropeFreqBase = 1000000f,
+            bosTokenId = 1,
+            eosTokenId = 2,
+            vocabSize = 151936,
+            supportsThinking = false,
+            alignment = 32L,
+            tensorDataOffset = 1024L,
+            tensors = listOf(
+                GgufTensorInfo("token_embd.weight", longArrayOf(1536, 151936), GgmlTensorType.Q4_K, 0L),
+                GgufTensorInfo("output_norm.weight", longArrayOf(1536), GgmlTensorType.F32, 1024L)
+            )
+        )
+        val report = GgufParser.evaluateCompatibility(meta, 1_100_000_000L, 8_000_000_000L, false)
+        assertEquals("REQUIRES_NATIVE_LLAMACPP", report.status)
+        assertFalse(report.canRunOnKotlinCpu)
+    }
+
+    @Test
+    fun `sha256 and constant time comparison verify API tokens safely`() {
+        val hash1 = KeystoreCrypto.sha256Hex("nxr_test_secret_token_123")
+        val hash2 = KeystoreCrypto.sha256Hex("nxr_test_secret_token_123")
+        val hashOther = KeystoreCrypto.sha256Hex("nxr_different_token_456")
+
+        assertEquals(64, hash1.length)
+        assertTrue(KeystoreCrypto.constantTimeEquals(hash1, hash2))
+        assertFalse(KeystoreCrypto.constantTimeEquals(hash1, hashOther))
+    }
+
+    @Test
+    fun `QR code generator rejects oversize payload cleanly`() {
+        val ok = QrMatrixGenerator.encode("http://192.168.0.105:11435/")
+        assertNotNull(ok)
+        val tooLong = QrMatrixGenerator.encode("http://example.local/" + "a".repeat(120))
+        org.junit.Assert.assertNull(tooLong)
+    }
+}

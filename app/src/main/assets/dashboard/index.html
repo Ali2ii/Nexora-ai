@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Nexora AI — Remote Workstation Control Center</title>
+<style>
+  :root {
+    --bg: #070B14; --surface: #0F172A; --card: #131E33; --border: #243249;
+    --accent: #2F81F7; --cyan: #38BDF8; --emerald: #10B981; --amber: #F59E0B;
+    --crimson: #F43F5E; --text: #F1F5F9; --muted: #94A3B8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; min-height: 100vh; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .brand { font-weight: 700; font-size: 1.15rem; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
+  .badge { font-family: ui-monospace, monospace; font-size: 0.75rem; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); color: var(--cyan); }
+  .badge.ok { color: var(--emerald); border-color: rgba(16,185,129,0.4); }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px; display: grid; grid-template-columns: 320px 1fr; gap: 18px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  h2 { font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  input, textarea, select { width: 100%; background: var(--surface); border: 1px solid var(--border); color: var(--text); border-radius: 9px; padding: 10px 12px; font-size: 0.9rem; }
+  button { background: var(--accent); color: #fff; border: none; border-radius: 9px; padding: 9px 14px; font-weight: 600; cursor: pointer; font-size: 0.85rem; }
+  button.secondary { background: var(--surface); border: 1px solid var(--border); color: var(--text); }
+  button.danger { background: rgba(244,63,94,0.18); border: 1px solid rgba(244,63,94,0.45); color: var(--crimson); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .metric-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .metric { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+  .metric label { font-size: 0.7rem; color: var(--muted); display: block; margin-bottom: 4px; }
+  .metric strong { font-family: ui-monospace, monospace; font-size: 0.95rem; }
+  #chatLog { height: 340px; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { padding: 10px 12px; border-radius: 10px; max-width: 88%; white-space: pre-wrap; font-size: 0.9rem; line-height: 1.45; }
+  .msg.user { align-self: flex-end; background: #132A4F; border: 1px solid rgba(47,129,247,0.4); }
+  .msg.assistant { align-self: flex-start; background: var(--card); border: 1px solid var(--border); }
+  #logsBox { height: 150px; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px; font-family: ui-monospace, monospace; font-size: 0.75rem; color: var(--muted); white-space: pre-wrap; }
+  .tabs { display: flex; gap: 8px; }
+  .tab { flex: 1; text-align: center; }
+  .tab.active { background: var(--accent); color: #fff; }
+  .hidden { display: none !important; }
+  .notice { font-size: 0.8rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">NEXORA AI <span class="badge">LOCAL WORKSTATION</span></div>
+  <div id="connBadge" class="badge">DISCONNECTED</div>
+</header>
+<main>
+  <section style="display:flex;flex-direction:column;gap:16px;">
+    <div class="card">
+      <h2>Authenticated Connection</h2>
+      <p class="notice">Enter an API key created in the Nexora AI Android app. Keys stay in memory only.</p>
+      <input id="apiKeyInput" type="password" placeholder="nxr_..." autocomplete="off" />
+      <div class="row">
+        <button id="connectBtn" style="flex:1">Connect</button>
+        <button id="disconnectBtn" class="secondary">Disconnect</button>
+      </div>
+      <div id="authStatus" class="notice">Waiting for API key.</div>
+    </div>
+
+    <div class="card">
+      <h2>Hardware Telemetry</h2>
+      <div class="metric-grid">
+        <div class="metric"><label>Device</label><strong id="mDevice">—</strong></div>
+        <div class="metric"><label>RAM Used</label><strong id="mRam">—</strong></div>
+        <div class="metric"><label>Thermal</label><strong id="mThermal">—</strong></div>
+        <div class="metric"><label>Battery</label><strong id="mBattery">—</strong></div>
+        <div class="metric"><label>Tok/s</label><strong id="mTps">—</strong></div>
+        <div class="metric"><label>Engine</label><strong id="mEngine">—</strong></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Local Model Control</h2>
+      <select id="modelSelect"></select>
+      <div class="row">
+        <button id="loadModelBtn" style="flex:1">Load Model</button>
+        <button id="unloadModelBtn" class="danger">Unload</button>
+      </div>
+      <div id="modelStatus" class="notice">No model loaded.</div>
+    </div>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:16px;">
+    <div class="tabs">
+      <button class="tab active" id="tabChat">Remote Chat</button>
+      <button class="tab secondary" id="tabRag">Local Documents & RAG</button>
+      <button class="tab secondary" id="tabLogs">Runtime Logs</button>
+    </div>
+
+    <div id="panelChat" class="card">
+      <h2>Streaming Chat (OpenAI /v1/chat/completions SSE)</h2>
+      <input id="sysPrompt" placeholder="System prompt" value="You are Nexora AI running locally on Android." />
+      <div class="row">
+        <label class="notice">Temp <input id="tempInput" type="number" step="0.1" min="0" max="2" value="0.7" style="width:70px"/></label>
+        <label class="notice">Max Tok <input id="maxTokInput" type="number" min="16" max="2048" value="256" style="width:80px"/></label>
+        <label class="notice"><input id="useRagCheck" type="checkbox" style="width:auto"/> Use Default RAG</label>
+      </div>
+      <div id="chatLog"></div>
+      <div class="row">
+        <textarea id="promptInput" rows="2" placeholder="Send prompt to Android local inference server..."></textarea>
+        <button id="sendBtn">Send</button>
+        <button id="stopBtn" class="danger">Stop</button>
+      </div>
+    </div>
+
+    <div id="panelRag" class="card hidden">
+      <h2>Local Document Upload & RAG Retrieval</h2>
+      <input id="docTitle" placeholder="Document title (e.g. architecture-notes.md)" />
+      <textarea id="docBody" rows="4" placeholder="Paste text or Markdown content to index locally on the phone..."></textarea>
+      <button id="uploadDocBtn">Index Locally on Device</button>
+      <div id="uploadStatus" class="notice"></div>
+      <div class="row">
+        <input id="ragQueryInput" placeholder="Search indexed local chunks..." />
+        <button id="ragSearchBtn">Search</button>
+      </div>
+      <div id="ragResults" class="notice"></div>
+    </div>
+
+    <div id="panelLogs" class="card hidden">
+      <h2>Runtime Logs</h2>
+      <button id="refreshLogsBtn" class="secondary">Refresh Logs</button>
+      <div id="logsBox">Connect to view sanitized runtime logs.</div>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  let apiKey = "";
+  let pollTimer = null;
+  let activeAbort = null;
+  const $ = (id) => document.getElementById(id);
+
+  function authHeaders() {
+    return { "Authorization": "Bearer " + apiKey, "Content-Type": "application/json" };
+  }
+
+  function addMessage(role, text) {
+    const el = document.createElement("div");
+    el.className = "msg " + role;
+    el.textContent = text;
+    $("chatLog").appendChild(el);
+    $("chatLog").scrollTop = $("chatLog").scrollHeight;
+    return el;
+  }
+
+  async function refreshAll() {
+    if (!apiKey) return;
+    try {
+      const [statusRes, metricsRes, modelsRes] = await Promise.all([
+        fetch("/server/status", { headers: authHeaders() }),
+        fetch("/metrics", { headers: authHeaders() }),
+        fetch("/v1/models", { headers: authHeaders() })
+      ]);
+      if (statusRes.status === 401) {
+        $("authStatus").textContent = "Authentication failed. Check API key.";
+        disconnect();
+        return;
+      }
+      const status = await statusRes.json();
+      const metrics = await metricsRes.json();
+      const models = await modelsRes.json();
+
+      $("connBadge").textContent = "CONNECTED • " + status.ip + ":" + status.port;
+      $("connBadge").className = "badge ok";
+      $("authStatus").textContent = "Authenticated. Local LAN connection active.";
+      $("mDevice").textContent = metrics.device || "Unavailable";
+      $("mRam").textContent = metrics.ram_used_percent != null ? metrics.ram_used_percent.toFixed(1) + "%" : "Unavailable";
+      $("mThermal").textContent = metrics.thermal_status || "Unavailable";
+      $("mBattery").textContent = metrics.battery_level_percent != null ? metrics.battery_level_percent + "%" : "Unavailable";
+      $("mTps").textContent = metrics.tokens_per_sec != null ? Number(metrics.tokens_per_sec).toFixed(2) : "Unavailable";
+      $("mEngine").textContent = status.backend_type || "CPU";
+      $("modelStatus").textContent = status.loaded_model_name ? ("Loaded: " + status.loaded_model_name) : "No model loaded.";
+
+      const sel = $("modelSelect");
+      const prev = sel.value;
+      sel.textContent = "";
+      (models.data || []).forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.name + " [" + m.quantization + " • " + m.compatibility + "]";
+        sel.appendChild(opt);
+      });
+      if (prev) sel.value = prev;
+    } catch (e) {
+      $("authStatus").textContent = "Connection error: " + e.message;
+    }
+  }
+
+  function disconnect() {
+    apiKey = "";
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+    $("connBadge").textContent = "DISCONNECTED";
+    $("connBadge").className = "badge";
+  }
+
+  $("connectBtn").addEventListener("click", async () => {
+    apiKey = $("apiKeyInput").value.trim();
+    if (!apiKey) { $("authStatus").textContent = "Enter an API key first."; return; }
+    await refreshAll();
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(refreshAll, 3000);
+  });
+
+  $("disconnectBtn").addEventListener("click", () => {
+    $("apiKeyInput").value = "";
+    disconnect();
+    $("authStatus").textContent = "Disconnected.";
+  });
+
+  $("loadModelBtn").addEventListener("click", async () => {
+    if (!apiKey || !$("modelSelect").value) return;
+    $("modelStatus").textContent = "Loading model...";
+    const res = await fetch("/api/models/load", {
+      method: "POST", headers: authHeaders(),
+      body: JSON.stringify({ model_id: $("modelSelect").value })
+    });
+    const data = await res.json();
+    $("modelStatus").textContent = res.ok ? ("Loaded: " + data.model) : ("Load error: " + data.error);
+    refreshAll();
+  });
+
+  $("unloadModelBtn").addEventListener("click", async () => {
+    if (!apiKey) return;
+    await fetch("/api/models/unload", { method: "POST", headers: authHeaders() });
+    refreshAll();
+  });
+
+  $("sendBtn").addEventListener("click", async () => {
+    const prompt = $("promptInput").value.trim();
+    if (!apiKey || !prompt) return;
+    $("promptInput").value = "";
+    addMessage("user", prompt);
+    const outEl = addMessage("assistant", "");
+    activeAbort = new AbortController();
+    try {
+      const payload = {
+        messages: [
+          { role: "system", content: $("sysPrompt").value },
+          { role: "user", content: prompt }
+        ],
+        stream: true,
+        temperature: parseFloat($("tempInput").value) || 0.7,
+        max_tokens: parseInt($("maxTokInput").value, 10) || 256,
+        collection_id: $("useRagCheck").checked ? "default_kb" : ""
+      };
+      const res = await fetch("/v1/chat/completions", {
+        method: "POST", headers: authHeaders(), body: JSON.stringify(payload), signal: activeAbort.signal
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        outEl.textContent = "Error: " + (err.error?.message || err.error || res.status);
+        return;
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const dataStr = line.slice(6).trim();
+          if (dataStr === "[DONE]") break;
+          try {
+            const parsed = JSON.parse(dataStr);
+            const delta = parsed.choices?.[0]?.delta?.content;
+            if (delta) outEl.textContent += delta;
+          } catch (_) {}
+        }
+      }
+    } catch (e) {
+      if (e.name !== "AbortError") outEl.textContent += "\n[Stream interrupted]";
+    } finally {
+      activeAbort = null;
+      refreshAll();
+    }
+  });
+
+  $("stopBtn").addEventListener("click", () => { if (activeAbort) activeAbort.abort(); });
+
+  $("uploadDocBtn").addEventListener("click", async () => {
+    if (!apiKey) return;
+    const res = await fetch("/api/documents/upload", {
+      method: "POST", headers: authHeaders(),
+      body: JSON.stringify({ title: $("docTitle").value, content: $("docBody").value })
+    });
+    const data = await res.json();
+    $("uploadStatus").textContent = res.ok ? ("Indexed " + data.title + " (" + data.chunks + " chunks)") : ("Error: " + data.error);
+  });
+
+  $("ragSearchBtn").addEventListener("click", async () => {
+    if (!apiKey) return;
+    const res = await fetch("/api/rag/query", {
+      method: "POST", headers: authHeaders(),
+      body: JSON.stringify({ query: $("ragQueryInput").value })
+    });
+    const data = await res.json();
+    const box = $("ragResults");
+    box.textContent = "";
+    if (!data.found) { box.textContent = "No relevant local source chunks found."; return; }
+    data.results.forEach((r) => {
+      const p = document.createElement("div");
+      p.style.marginTop = "8px";
+      p.textContent = "[" + r.document + " • p." + r.page + " • score " + Number(r.score).toFixed(2) + "] " + r.content;
+      box.appendChild(p);
+    });
+  });
+
+  $("refreshLogsBtn").addEventListener("click", async () => {
+    if (!apiKey) return;
+    const res = await fetch("/api/logs", { headers: authHeaders() });
+    const data = await res.json();
+    $("logsBox").textContent = (data.logs || []).map((l) => "[" + l.level + "][" + l.category + "] " + l.message).join("\n");
+  });
+
+  function showTab(name) {
+    ["Chat", "Rag", "Logs"].forEach((t) => {
+      $("panel" + t).classList.toggle("hidden", t !== name);
+      $("tab" + t).className = t === name ? "tab active" : "tab secondary";
+    });
+  }
+  $("tabChat").addEventListener("click", () => showTab("Chat"));
+  $("tabRag").addEventListener("click", () => showTab("Rag"));
+  $("tabLogs").addEventListener("click", () => showTab("Logs"));
+})();
+</script>
+</body>
+</html>
