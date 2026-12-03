@@ -81,7 +81,7 @@ object ModelCatalog {
             expectedSha256 = null,
             kotlinCpuCompatible = false,
             supportsThinking = false,
-            notes = "Requires native llama.cpp NDK backend (qwen2 architecture + Q4_K_M quantization). Recommended target for Dimensity 8300 Ultra once NDK backend is compiled."
+            notes = "Recommended for POCO X6 Pro (Dimensity 8300 Ultra). Runs natively via bundled llama.cpp (ARM64 NEON/i8mm CPU or Mali-G615 Vulkan GPU offload)."
         ),
         CatalogModelEntry(
             id = "llama-3.2-3b-q4_k_m",
@@ -97,7 +97,23 @@ object ModelCatalog {
             expectedSha256 = null,
             kotlinCpuCompatible = false,
             supportsThinking = false,
-            notes = "High-quality 3B model for POCO X6 Pro (8–12 GB RAM). Requires native llama.cpp NDK build for Q4_K_M execution."
+            notes = "High-quality 3B model for 8–12 GB RAM devices. Runs natively via bundled llama.cpp with Vulkan GPU offload (-ngl -1 or -ngl 20)."
+        ),
+        CatalogModelEntry(
+            id = "nomic-embed-text-v1.5-q4_k_m",
+            name = "Nomic Embed Text v1.5 (Q4_K_M • RAG)",
+            repoId = "nomic-ai/nomic-embed-text-v1.5-GGUF",
+            fileName = "nomic-embed-text-v1.5.Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q4_K_M.gguf",
+            architecture = "nomic-bert",
+            quantization = "Q4_K_M",
+            parameterCount = "137M",
+            approxSizeBytes = 84_000_000L,
+            recommendedRamGb = 2,
+            expectedSha256 = null,
+            kotlinCpuCompatible = false,
+            supportsThinking = false,
+            notes = "Compact 768-dim neural embedding GGUF model. Assign as your Local RAG Embedding Model via native llama.cpp embedding mode."
         )
     )
 }

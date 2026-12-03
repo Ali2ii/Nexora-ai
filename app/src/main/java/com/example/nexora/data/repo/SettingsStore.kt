@@ -23,7 +23,9 @@ data class WorkstationPreferences(
     val defaultMaxTokens: Int = 512,
     val defaultCpuThreads: Int = 4,
     val defaultSystemPrompt: String = "You are Nexora AI, a concise, accurate local assistant running directly on this Android device.",
-    val strictOfflineMode: Boolean = false
+    val strictOfflineMode: Boolean = false,
+    val preferredBackendMode: String = "AUTO", // "AUTO", "LLAMACPP_VULKAN", "LLAMACPP_CPU"
+    val gpuOffloadLayers: Int = -1 // -1 = All layers, 0 = CPU only, 1..64 = explicit layer count
 )
 
 class SettingsStore(private val context: Context) {
@@ -38,6 +40,8 @@ class SettingsStore(private val context: Context) {
         val DEFAULT_CPU_THREADS = intPreferencesKey("default_cpu_threads")
         val DEFAULT_SYSTEM_PROMPT = stringPreferencesKey("default_system_prompt")
         val STRICT_OFFLINE_MODE = booleanPreferencesKey("strict_offline_mode")
+        val PREFERRED_BACKEND_MODE = stringPreferencesKey("preferred_backend_mode")
+        val GPU_OFFLOAD_LAYERS = intPreferencesKey("gpu_offload_layers")
     }
 
     val preferences: Flow<WorkstationPreferences> = context.nexoraPrefs.data.map { prefs ->
@@ -51,7 +55,9 @@ class SettingsStore(private val context: Context) {
             defaultCpuThreads = prefs[Keys.DEFAULT_CPU_THREADS] ?: Runtime.getRuntime().availableProcessors().coerceIn(2, 6),
             defaultSystemPrompt = prefs[Keys.DEFAULT_SYSTEM_PROMPT]
                 ?: "You are Nexora AI, a concise, accurate local assistant running directly on this Android device.",
-            strictOfflineMode = prefs[Keys.STRICT_OFFLINE_MODE] ?: false
+            strictOfflineMode = prefs[Keys.STRICT_OFFLINE_MODE] ?: false,
+            preferredBackendMode = prefs[Keys.PREFERRED_BACKEND_MODE] ?: "AUTO",
+            gpuOffloadLayers = prefs[Keys.GPU_OFFLOAD_LAYERS] ?: -1
         )
     }
 
@@ -83,5 +89,14 @@ class SettingsStore(private val context: Context) {
 
     suspend fun updateStrictOfflineMode(enabled: Boolean) {
         context.nexoraPrefs.edit { it[Keys.STRICT_OFFLINE_MODE] = enabled }
+    }
+
+    suspend fun updateExecutionBackend(mode: String) {
+        context.nexoraPrefs.edit { it[Keys.PREFERRED_BACKEND_MODE] = mode.uppercase() }
+    }
+
+    suspend fun updateGpuOffloadLayers(layers: Int) {
+        val clamped = if (layers < 0) -1 else layers.coerceIn(0, 64)
+        context.nexoraPrefs.edit { it[Keys.GPU_OFFLOAD_LAYERS] = clamped }
     }
 }

@@ -17,6 +17,7 @@ import com.example.nexora.data.db.ModelEntity
 import com.example.nexora.data.db.RuntimeLogEntity
 import com.example.nexora.data.db.ServerSettingsEntity
 import com.example.nexora.data.repo.WorkstationPreferences
+import com.example.nexora.documents.ActiveEmbeddingModelInfo
 import com.example.nexora.documents.RagHit
 import com.example.nexora.hardware.HardwareSnapshot
 import com.example.nexora.hardware.TelemetrySample
@@ -118,6 +119,14 @@ class NexoraViewModel(
     private val _inferenceMetrics = MutableStateFlow(backendRegistry.activeEngine.getPerformanceMetrics())
     val inferenceMetrics: StateFlow<InferenceMetrics> = _inferenceMetrics.asStateFlow()
 
+    val activeEmbeddingModel: StateFlow<ActiveEmbeddingModelInfo?> = ragEngine.activeEmbeddingModel
+
+    val nativeLlamaLoaded: Boolean
+        get() = backendRegistry.nativeLlamaLoaded
+
+    val nativeVulkanAvailable: Boolean
+        get() = backendRegistry.nativeVulkanAvailable
+
     private val _modelsStorageBytes = MutableStateFlow(0L)
     val modelsStorageBytes: StateFlow<Long> = _modelsStorageBytes.asStateFlow()
 
@@ -172,6 +181,13 @@ class NexoraViewModel(
             repo.getServerSettingsOnce()
             refreshModelsStorage()
         }
+        viewModelScope.launch {
+            settingsStore.preferences.collect { prefs ->
+                backendRegistry.selectBackendMode(prefs.preferredBackendMode)
+                _runtimeInfo.value = backendRegistry.activeEngine.getRuntimeInfo()
+                _allBackends.value = backendRegistry.allRuntimeInfos()
+            }
+        }
         startHardwarePolling()
     }
 
@@ -183,14 +199,21 @@ class NexoraViewModel(
         _statusMessage.value = message
     }
 
+    private suspend fun sampleCurrentHardware(): HardwareSnapshot = hardwareProvider.sample(
+        activeEngineId = backendRegistry.activeEngine.engineId,
+        nativeLlamaLoaded = backendRegistry.nativeLlamaLoaded,
+        nativeVulkanAvailable = backendRegistry.nativeVulkanAvailable,
+        nativeVulkanActive = backendRegistry.nativeVulkanActive,
+        offloadedGpuLayers = backendRegistry.actualOffloadedLayers,
+        totalModelLayers = backendRegistry.actualTotalLayers,
+        gpuInferenceVerified = backendRegistry.actualGpuInferenceVerified,
+        nativeGpuDeviceName = backendRegistry.actualGpuDeviceName
+    )
+
     private fun startHardwarePolling() {
         viewModelScope.launch {
             while (isActive) {
-                val snap = hardwareProvider.sample(
-                    activeEngineId = backendRegistry.activeEngine.engineId,
-                    nativeLlamaLoaded = backendRegistry.nativeLlamaLoaded,
-                    nativeVulkanActive = backendRegistry.nativeVulkanActive
-                )
+                val snap = sampleCurrentHardware()
                 _hardwareSnapshot.value = snap
                 _runtimeInfo.value = backendRegistry.activeEngine.getRuntimeInfo()
                 _allBackends.value = backendRegistry.allRuntimeInfos()
@@ -262,17 +285,32 @@ class NexoraViewModel(
         }
     }
 
-    fun loadModel(model: ModelEntity) {
+    fun loadModel(
+        model: ModelEntity,
+        overrideBackendId: String? = null,
+        overrideGpuLayers: Int? = null
+    ) {
         viewModelScope.launch {
             _isModelLoading.value = true
+            if (overrideBackendId != null) {
+                backendRegistry.selectBackendMode(overrideBackendId)
+            }
             val cfg = _chatConfig.value
+            val prefs = preferences.value
+            val effectiveGpuLayers = when {
+                backendRegistry.activeEngine.engineId == "LLAMACPP_CPU" ||
+                    backendRegistry.activeEngine.engineId == "CPU_KOTLIN" -> 0
+                overrideGpuLayers != null -> overrideGpuLayers
+                else -> prefs.gpuOffloadLayers
+            }
             val result = backendRegistry.activeEngine.loadModel(
                 modelId = model.id,
                 modelPath = model.filePath,
                 config = ModelLoadConfig(
                     contextSize = cfg.contextSize,
                     cpuThreads = cfg.cpuThreads,
-                    gpuLayers = 0
+                    gpuLayers = effectiveGpuLayers,
+                    useMmap = true
                 )
             )
             _isModelLoading.value = false
@@ -280,15 +318,53 @@ class NexoraViewModel(
                 onSuccess = { rt ->
                     repo.markModelLoaded(model.id)
                     _runtimeInfo.value = rt
+                    _allBackends.value = backendRegistry.allRuntimeInfos()
                     _inferenceMetrics.value = backendRegistry.activeEngine.getPerformanceMetrics()
-                    repo.log("INFO", "INFERENCE", "Loaded model '${model.name}' on ${rt.displayName}")
-                    postStatus("Loaded ${model.name}")
+                    _hardwareSnapshot.value = sampleCurrentHardware()
+                    val offloadSuffix = if (rt.totalModelLayers > 0) {
+                        " (${rt.offloadedGpuLayers}/${rt.totalModelLayers} GPU layers)"
+                    } else ""
+                    repo.log("INFO", "INFERENCE", "Loaded model '${model.name}' on ${rt.displayName}$offloadSuffix")
+                    postStatus("Loaded ${model.name} on ${rt.displayName}$offloadSuffix")
                 },
                 onFailure = { e ->
                     repo.log("ERROR", "INFERENCE", "Failed to load '${model.name}': ${e.message}")
-                    postStatus("Load blocked: ${e.message}")
+                    postStatus("Load failed: ${e.message}")
                 }
             )
+        }
+    }
+
+    fun assignRagEmbeddingModel(model: ModelEntity) {
+        viewModelScope.launch {
+            _isModelLoading.value = true
+            val prefs = preferences.value
+            val gpuLayers = if (backendRegistry.nativeVulkanAvailable && prefs.preferredBackendMode != "LLAMACPP_CPU") {
+                prefs.gpuOffloadLayers
+            } else 0
+            val res = ragEngine.assignEmbeddingModel(
+                modelId = model.id,
+                modelName = model.name,
+                modelPath = model.filePath,
+                cpuThreads = _chatConfig.value.cpuThreads,
+                gpuLayers = gpuLayers
+            )
+            _isModelLoading.value = false
+            res.fold(
+                onSuccess = { info ->
+                    postStatus("Local RAG Embedder active: ${info.modelName} (${info.dimension}d, ${info.backendLabel})")
+                },
+                onFailure = { err ->
+                    postStatus("RAG embedding load failed: ${err.message}")
+                }
+            )
+        }
+    }
+
+    fun clearRagEmbeddingModel() {
+        viewModelScope.launch {
+            ragEngine.clearEmbeddingModel()
+            postStatus("Local RAG reverted to built-in 384d offline embedder")
         }
     }
 
@@ -296,6 +372,8 @@ class NexoraViewModel(
         viewModelScope.launch {
             backendRegistry.activeEngine.unloadModel()
             _runtimeInfo.value = backendRegistry.activeEngine.getRuntimeInfo()
+            _allBackends.value = backendRegistry.allRuntimeInfos()
+            _hardwareSnapshot.value = sampleCurrentHardware()
             repo.log("INFO", "INFERENCE", "Unloaded active model")
             postStatus("Model unloaded")
         }
@@ -307,6 +385,9 @@ class NexoraViewModel(
                 backendRegistry.activeEngine.unloadModel()
                 _runtimeInfo.value = backendRegistry.activeEngine.getRuntimeInfo()
             }
+            if (ragEngine.activeEmbeddingModel.value?.modelId == model.id) {
+                ragEngine.clearEmbeddingModel()
+            }
             modelFileManager.deleteModelAndFile(model)
             refreshModelsStorage()
             postStatus("Deleted ${model.name}")
@@ -314,13 +395,33 @@ class NexoraViewModel(
     }
 
     fun selectBackend(engineId: String) {
-        backendRegistry.selectEngine(engineId).fold(
-            onSuccess = {
-                _runtimeInfo.value = it.getRuntimeInfo()
-                postStatus("Active backend: ${it.displayName}")
-            },
-            onFailure = { e -> postStatus(e.message ?: "Backend unavailable") }
-        )
+        selectBackendMode(engineId)
+    }
+
+    fun selectBackendMode(mode: String) {
+        viewModelScope.launch {
+            backendRegistry.selectBackendMode(mode).fold(
+                onSuccess = { engine ->
+                    settingsStore.updateExecutionBackend(mode)
+                    _runtimeInfo.value = engine.getRuntimeInfo()
+                    _allBackends.value = backendRegistry.allRuntimeInfos()
+                    _hardwareSnapshot.value = sampleCurrentHardware()
+                    val label = if (mode.equals("AUTO", ignoreCase = true)) {
+                        "Auto (${engine.displayName})"
+                    } else {
+                        engine.displayName
+                    }
+                    postStatus("Execution backend: $label (reload model to apply offload changes)")
+                },
+                onFailure = { e -> postStatus(e.message ?: "Backend unavailable") }
+            )
+        }
+    }
+
+    fun setGpuOffloadLayers(layers: Int) {
+        viewModelScope.launch {
+            settingsStore.updateGpuOffloadLayers(layers)
+        }
     }
 
     // --- Chat Actions ---
@@ -695,11 +796,7 @@ class NexoraViewModel(
                 )
             )
             val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            val hw = hardwareProvider.sample(
-                activeEngineId = rt.engineId,
-                nativeLlamaLoaded = backendRegistry.nativeLlamaLoaded,
-                nativeVulkanActive = backendRegistry.nativeVulkanActive
-            )
+            val hw = sampleCurrentHardware()
             res.fold(
                 onSuccess = { gen ->
                     val session = BenchmarkSessionEntity(
@@ -718,10 +815,11 @@ class NexoraViewModel(
                         deviceTempC = hw.batteryTempC,
                         thermalStatus = hw.thermalStatus,
                         status = "COMPLETED",
-                        notes = "Greedy decode (temp=0.0, max_tokens=32)"
+                        notes = "Greedy decode (temp=0.0, max_tokens=32, gpuLayers=${gen.metrics.offloadedGpuLayers})"
                     )
                     repo.insertBenchmark(session)
                     _inferenceMetrics.value = gen.metrics
+                    _hardwareSnapshot.value = sampleCurrentHardware()
                     repo.log("INFO", "HARDWARE", "Benchmark completed: ${String.format("%.2f", session.generationTokPerSec)} tok/s on ${session.backend}")
                     postStatus("Benchmark complete: ${String.format("%.2f", session.generationTokPerSec)} tok/s")
                 },
@@ -740,26 +838,27 @@ class NexoraViewModel(
             val report = hardwareProvider.runGpuDiagnosticTest(
                 activeEngineId = backendRegistry.activeEngine.engineId,
                 nativeLlamaLoaded = backendRegistry.nativeLlamaLoaded,
-                nativeVulkanActive = backendRegistry.nativeVulkanActive
+                nativeVulkanAvailable = backendRegistry.nativeVulkanAvailable,
+                nativeVulkanActive = backendRegistry.nativeVulkanActive,
+                offloadedGpuLayers = backendRegistry.actualOffloadedLayers,
+                totalModelLayers = backendRegistry.actualTotalLayers,
+                gpuInferenceVerified = backendRegistry.actualGpuInferenceVerified,
+                nativeGpuDeviceName = backendRegistry.actualGpuDeviceName
             )
-            // Refresh full hardware snapshot immediately with the validated GPU report
-            val updatedSnap = hardwareProvider.sample(
-                activeEngineId = backendRegistry.activeEngine.engineId,
-                nativeLlamaLoaded = backendRegistry.nativeLlamaLoaded,
-                nativeVulkanActive = backendRegistry.nativeVulkanActive
-            )
+            // Refresh full hardware snapshot immediately with the validated GPU & NPU report
+            val updatedSnap = sampleCurrentHardware()
             _hardwareSnapshot.value = updatedSnap
             val compute = report.computeValidation
             repo.log(
                 level = if (compute.state == com.example.nexora.hardware.GpuDiagnosticState.AVAILABLE) "INFO" else "WARN",
                 category = "HARDWARE",
-                message = "GPU diagnostic test: compute=${compute.state.label} (${compute.executionBackend}, ${compute.durationMs ?: 0}ms), AI GPU=${report.aiGpuInferenceStatus.state.label}, util=${report.gpuUtilizationStatus.state.label}"
+                message = "GPU/NPU diagnostic: compute=${compute.state.label} (${compute.executionBackend}, ${compute.durationMs ?: 0}ms), AI GPU=${report.aiGpuInferenceStatus.state.label}, NPU=${report.npuDiagnostics.state.label}"
             )
             postStatus(
                 if (compute.state == com.example.nexora.hardware.GpuDiagnosticState.AVAILABLE) {
-                    "GPU compute verified (${compute.durationMs}ms on ${compute.deviceUsed}). AI GPU offload: ${report.aiGpuInferenceStatus.state.label}."
+                    "GPU compute verified (${compute.durationMs}ms on ${compute.deviceUsed}). AI GPU: ${report.aiGpuInferenceStatus.state.label} • NPU: ${report.npuDiagnostics.state.label}."
                 } else {
-                    "GPU diagnostic completed: Compute ${compute.state.label} • Utilization ${report.gpuUtilizationStatus.state.label}"
+                    "Diagnostics completed: Compute ${compute.state.label} • AI GPU ${report.aiGpuInferenceStatus.state.label} • NPU ${report.npuDiagnostics.state.label}"
                 }
             )
             _isGpuDiagRunning.value = false

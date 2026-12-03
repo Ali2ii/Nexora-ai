@@ -31,7 +31,11 @@ enum class GgmlTensorType(val code: Int, val label: String) {
     IQ3_S(21, "IQ3_S"),
     IQ2_S(22, "IQ2_S"),
     IQ4_XS(23, "IQ4_XS"),
+    IQ1_M(29, "IQ1_M"),
     BF16(30, "BF16"),
+    TQ1_0(34, "TQ1_0"),
+    TQ2_0(35, "TQ2_0"),
+    MXFP4(39, "MXFP4"),
     UNKNOWN(-1, "UNKNOWN");
 
     companion object {
@@ -76,9 +80,27 @@ data class GgufMetadata(
 )
 
 data class ModelCompatibilityReport(
-    val status: String, // "COMPATIBLE_CPU", "REQUIRES_NATIVE_LLAMACPP", "INCOMPATIBLE"
+    val status: String, // "NATIVE_READY", "EMBEDDING_MODEL", "COMPATIBLE_CPU", "REQUIRES_NATIVE_LLAMACPP", "INCOMPATIBLE"
     val summary: String,
     val canRunOnKotlinCpu: Boolean,
+    val estimatedRamBytes: Long
+)
+
+enum class AdvisorySeverity {
+    RECOMMENDED,
+    INFO,
+    CAUTION,
+    FALLBACK
+}
+
+data class ModelHardwareAdvisory(
+    val severity: AdvisorySeverity,
+    val badgeLabel: String,
+    val recommendedBackendId: String,
+    val recommendedGpuLayers: Int,
+    val isEmbeddingModel: Boolean,
+    val headline: String,
+    val detail: String,
     val estimatedRamBytes: Long
 )
 
@@ -242,6 +264,158 @@ object GgufParser {
         }
     }
 
+    fun isEmbeddingArchitecture(architecture: String, modelName: String? = null): Boolean {
+        val arch = architecture.trim().lowercase()
+        val name = modelName.orEmpty().trim().lowercase()
+        val exactEmbeddingArches = setOf(
+            "bert",
+            "nomic-bert",
+            "nomic-bert-moe",
+            "jina-bert-v2",
+            "neo-bert",
+            "gemma-embedding",
+            "embeddinggemma",
+            "bge",
+            "e5",
+            "minilm",
+            "snowflake-arctic-embed"
+        )
+        return arch in exactEmbeddingArches ||
+            arch.contains("embed") ||
+            arch.contains("bert") ||
+            name.contains("embed") ||
+            name.contains("bge-") ||
+            name.contains("e5-") ||
+            name.contains("minilm")
+    }
+
+    /**
+     * Non-blocking hardware-aware recommendation and warning system.
+     * Evaluates device RAM, Vulkan GPU readiness, model size, architecture, and quantization,
+     * providing actionable guidance (e.g. Vulkan GPU -ngl recommendation, RAM warning, or
+     * Local RAG Embedding assignment) without hard-blocking valid GGUF files.
+     */
+    fun evaluateHardwareAdvisory(
+        architecture: String,
+        quantization: String,
+        fileSizeBytes: Long,
+        totalRamBytes: Long,
+        availableRamBytes: Long,
+        nativeLlamaLoaded: Boolean,
+        nativeVulkanAvailable: Boolean,
+        modelName: String? = null
+    ): ModelHardwareAdvisory {
+        val estimatedRam = (fileSizeBytes * 1.25).toLong() + 192L * 1024L * 1024L
+        val isEmbedding = isEmbeddingArchitecture(architecture, modelName)
+        val effectiveAvailRam = if (availableRamBytes > 0L) availableRamBytes else totalRamBytes
+        val ramTight = effectiveAvailRam > 0L && fileSizeBytes >= (effectiveAvailRam * 0.78).toLong()
+        val ramVeryTight = effectiveAvailRam > 0L && fileSizeBytes >= (effectiveAvailRam * 0.92).toLong()
+
+        val suggestedGpuLayers = when {
+            !nativeVulkanAvailable -> 0
+            fileSizeBytes <= 2_200_000_000L -> -1 // All layers
+            fileSizeBytes <= 4_500_000_000L -> 20
+            else -> 12
+        }
+        val nglLabel = if (suggestedGpuLayers < 0) "All (-ngl -1)" else "-ngl $suggestedGpuLayers"
+
+        if (isEmbedding) {
+            return ModelHardwareAdvisory(
+                severity = AdvisorySeverity.INFO,
+                badgeLabel = "RAG EMBEDDING",
+                recommendedBackendId = if (nativeLlamaLoaded && nativeVulkanAvailable) "LLAMACPP_VULKAN" else "LLAMACPP_CPU",
+                recommendedGpuLayers = if (nativeVulkanAvailable) -1 else 0,
+                isEmbeddingModel = true,
+                headline = "Embedding architecture ($architecture) — recommended for Local RAG Embeddings",
+                detail = if (nativeLlamaLoaded) {
+                    "Assign this model as your Local RAG Embedding Model to index documents with native llama.cpp vector embeddings (mmap enabled, est. ${formatSize(estimatedRam)}). You can still inspect or test-load it directly."
+                } else {
+                    "Embedding GGUF architecture ($architecture). Requires native libnexora_llama.so to generate neural embeddings."
+                },
+                estimatedRamBytes = estimatedRam
+            )
+        }
+
+        if (nativeLlamaLoaded) {
+            if (ramVeryTight) {
+                return ModelHardwareAdvisory(
+                    severity = AdvisorySeverity.CAUTION,
+                    badgeLabel = "HIGH RAM WARNING",
+                    recommendedBackendId = "LLAMACPP_CPU",
+                    recommendedGpuLayers = 0,
+                    isEmbeddingModel = false,
+                    headline = "Warning: Model size (${formatSize(fileSizeBytes)}) is very close to available RAM (${formatSize(effectiveAvailRam)})",
+                    detail = "Native llama.cpp uses mmap streaming to minimize resident memory, but Android may terminate large allocations. Consider CPU mode (-ngl 0) and smaller context, or tap Load Model to try anyway.",
+                    estimatedRamBytes = estimatedRam
+                )
+            }
+            if (ramTight) {
+                return ModelHardwareAdvisory(
+                    severity = AdvisorySeverity.CAUTION,
+                    badgeLabel = "RAM CAUTION",
+                    recommendedBackendId = if (nativeVulkanAvailable) "LLAMACPP_VULKAN" else "LLAMACPP_CPU",
+                    recommendedGpuLayers = if (nativeVulkanAvailable) 12 else 0,
+                    isEmbeddingModel = false,
+                    headline = "Caution: Model (${formatSize(fileSizeBytes)}) is close to available RAM (${formatSize(effectiveAvailRam)})",
+                    detail = if (nativeVulkanAvailable) {
+                        "Recommended: Partial Vulkan GPU offload (-ngl 12) or CPU mode with mmap. Estimated peak footprint ~${formatSize(estimatedRam)}."
+                    } else {
+                        "Recommended: Native llama.cpp CPU with mmap and 2048 context. Estimated peak footprint ~${formatSize(estimatedRam)}."
+                    },
+                    estimatedRamBytes = estimatedRam
+                )
+            }
+            if (nativeVulkanAvailable) {
+                return ModelHardwareAdvisory(
+                    severity = AdvisorySeverity.RECOMMENDED,
+                    badgeLabel = "VULKAN READY",
+                    recommendedBackendId = "LLAMACPP_VULKAN",
+                    recommendedGpuLayers = suggestedGpuLayers,
+                    isEmbeddingModel = false,
+                    headline = "Recommended: Vulkan GPU ($nglLabel)",
+                    detail = "Native llama.cpp supports $architecture ($quantization) with Vulkan GPU offload and mmap. Est. RAM ~${formatSize(estimatedRam)}.",
+                    estimatedRamBytes = estimatedRam
+                )
+            }
+            return ModelHardwareAdvisory(
+                severity = AdvisorySeverity.RECOMMENDED,
+                badgeLabel = "NATIVE CPU READY",
+                recommendedBackendId = "LLAMACPP_CPU",
+                recommendedGpuLayers = 0,
+                isEmbeddingModel = false,
+                headline = "Recommended: Native llama.cpp CPU (ARM64 NEON/i8mm)",
+                detail = "Native llama.cpp supports $architecture ($quantization) with mmap. Vulkan GPU device unavailable on this runtime. Est. RAM ~${formatSize(estimatedRam)}.",
+                estimatedRamBytes = estimatedRam
+            )
+        }
+
+        val isKotlinArch = architecture.equals("llama", ignoreCase = true)
+        val isKotlinQuant = quantization.uppercase() in setOf("F32", "F16", "Q4_0", "Q8_0")
+        return if (isKotlinArch && isKotlinQuant) {
+            ModelHardwareAdvisory(
+                severity = AdvisorySeverity.FALLBACK,
+                badgeLabel = "KOTLIN CPU FALLBACK",
+                recommendedBackendId = "CPU_KOTLIN",
+                recommendedGpuLayers = 0,
+                isEmbeddingModel = false,
+                headline = "Fallback: Kotlin CPU Transformer ($architecture / $quantization)",
+                detail = "Native libnexora_llama.so is unavailable in this environment; using built-in Kotlin CPU engine.",
+                estimatedRamBytes = estimatedRam
+            )
+        } else {
+            ModelHardwareAdvisory(
+                severity = AdvisorySeverity.CAUTION,
+                badgeLabel = "NEEDS NATIVE ABI",
+                recommendedBackendId = "LLAMACPP_CPU",
+                recommendedGpuLayers = 0,
+                isEmbeddingModel = false,
+                headline = "Note: Architecture '$architecture' ($quantization) requires native arm64-v8a llama.cpp",
+                detail = "libnexora_llama.so is not loaded in this environment (e.g. non-arm64 emulator). On arm64-v8a devices like POCO X6 Pro, native llama.cpp loads this GGUF directly.",
+                estimatedRamBytes = estimatedRam
+            )
+        }
+    }
+
     fun evaluateCompatibility(
         metadata: GgufMetadata,
         fileSizeBytes: Long,
@@ -249,50 +423,54 @@ object GgufParser {
         nativeLlamaLoaded: Boolean
     ): ModelCompatibilityReport {
         val estimatedRam = (fileSizeBytes * 1.25).toLong() + 128L * 1024L * 1024L
-        if (availableRamBytes > 0L && fileSizeBytes > (availableRamBytes * 0.90).toLong()) {
-            return ModelCompatibilityReport(
-                status = "INCOMPATIBLE",
-                summary = "File (${formatSize(fileSizeBytes)}) exceeds 90% of available RAM (${formatSize(availableRamBytes)}). High OOM risk.",
-                canRunOnKotlinCpu = false,
-                estimatedRamBytes = estimatedRam
-            )
-        }
-
         val tensorTypes = metadata.tensors.map { it.type }.toSet()
         val unsupportedTypes = tensorTypes - SUPPORTED_KOTLIN_TENSOR_TYPES
         val isLlamaArch = metadata.architecture == "llama"
         val hasCoreTensors = metadata.tensors.any { it.name == "token_embd.weight" } &&
             metadata.tensors.any { it.name == "output_norm.weight" } &&
             metadata.blockCount > 0 && metadata.embeddingLength > 0
+        val canRunKotlin = isLlamaArch && unsupportedTypes.isEmpty() && hasCoreTensors && metadata.vocabSize > 0
+        val isEmbedding = isEmbeddingArchitecture(metadata.architecture, metadata.modelName)
+        val ramWarning = if (availableRamBytes > 0L && fileSizeBytes > (availableRamBytes * 0.85).toLong()) {
+            " Warning: file (${formatSize(fileSizeBytes)}) is close to available RAM (${formatSize(availableRamBytes)})."
+        } else ""
 
-        if (isLlamaArch && unsupportedTypes.isEmpty() && hasCoreTensors && metadata.vocabSize > 0) {
+        if (nativeLlamaLoaded) {
+            if (isEmbedding) {
+                return ModelCompatibilityReport(
+                    status = "EMBEDDING_MODEL",
+                    summary = "GGUF v${metadata.version} embedding model (${metadata.architecture}, ${metadata.quantizationLabel}) — ready for Local RAG Embeddings via native llama.cpp.$ramWarning",
+                    canRunOnKotlinCpu = false,
+                    estimatedRamBytes = estimatedRam
+                )
+            }
+            return ModelCompatibilityReport(
+                status = "NATIVE_READY",
+                summary = "Verified GGUF v${metadata.version} (${metadata.architecture}, ${metadata.quantizationLabel}) — ready for native llama.cpp (CPU & Vulkan GPU).$ramWarning",
+                canRunOnKotlinCpu = canRunKotlin,
+                estimatedRamBytes = estimatedRam
+            )
+        }
+
+        if (canRunKotlin) {
             return ModelCompatibilityReport(
                 status = "COMPATIBLE_CPU",
-                summary = "Verified GGUF v${metadata.version} (${metadata.architecture}, ${metadata.quantizationLabel}) — ready for built-in Kotlin CPU Transformer engine.",
+                summary = "Verified GGUF v${metadata.version} (${metadata.architecture}, ${metadata.quantizationLabel}) — ready for built-in Kotlin CPU Transformer engine.$ramWarning",
                 canRunOnKotlinCpu = true,
                 estimatedRamBytes = estimatedRam
             )
         }
 
-        if (nativeLlamaLoaded) {
-            return ModelCompatibilityReport(
-                status = "COMPATIBLE_CPU",
-                summary = "GGUF v${metadata.version} (${metadata.architecture}, ${metadata.quantizationLabel}) supported via native llama.cpp backend.",
-                canRunOnKotlinCpu = false,
-                estimatedRamBytes = estimatedRam
-            )
-        }
-
         val reasonParts = mutableListOf<String>()
-        if (!isLlamaArch) reasonParts += "architecture '${metadata.architecture}' (built-in CPU engine supports 'llama')"
+        if (!isLlamaArch) reasonParts += "architecture '${metadata.architecture}'"
         if (unsupportedTypes.isNotEmpty()) {
-            reasonParts += "quantization ${unsupportedTypes.joinToString { it.label }} (built-in CPU supports F32/F16/Q8_0/Q4_0)"
+            reasonParts += "quantization ${unsupportedTypes.joinToString { it.label }}"
         }
-        if (!hasCoreTensors) reasonParts += "missing standard Llama transformer weight tensors"
+        if (!hasCoreTensors) reasonParts += "non-standard tensor layout"
 
         return ModelCompatibilityReport(
-            status = "REQUIRES_NATIVE_LLAMACPP",
-            summary = "Valid GGUF v${metadata.version}, but requires native llama.cpp NDK build due to: ${reasonParts.joinToString("; ")}.",
+            status = if (isEmbedding) "EMBEDDING_MODEL" else "REQUIRES_NATIVE_LLAMACPP",
+            summary = "Valid GGUF v${metadata.version} (${reasonParts.joinToString("; ")}) — requires arm64-v8a native llama.cpp library.$ramWarning",
             canRunOnKotlinCpu = false,
             estimatedRamBytes = estimatedRam
         )
@@ -327,6 +505,14 @@ object GgufParser {
         28 -> "IQ2_S"
         29 -> "IQ2_M"
         30 -> "IQ4_XS"
+        31 -> "IQ1_M"
+        32 -> "BF16"
+        33 -> "Q4_0_4_4"
+        34 -> "Q4_0_4_8"
+        35 -> "Q4_0_8_8"
+        36 -> "TQ1_0"
+        37 -> "TQ2_0"
+        38 -> "MXFP4"
         else -> null
     }
 

@@ -27,6 +27,9 @@ class HardwareDiagnosticsProvider(private val context: Context) {
     private var cachedOpenClProbe: NativeOpenClProbeResult? = null
 
     @Volatile
+    private var cachedNpuProbe: NativeNpuProbeResult? = null
+
+    @Volatile
     private var lastComputeValidation: GpuComputeValidationResult = GpuComputeValidationResult(
         state = GpuDiagnosticState.NOT_TESTED,
         executionBackend = "Not run yet",
@@ -43,21 +46,27 @@ class HardwareDiagnosticsProvider(private val context: Context) {
     private var lastProcessCpuMs: Long = 0L
 
     /**
-     * Runs a real GPU diagnostic validation:
-     * 1. Re-enumerates OpenGL ES 3.1+, Vulkan physical devices, and OpenCL runtime availability.
+     * Runs a real GPU & NPU diagnostic validation:
+     * 1. Re-enumerates OpenGL ES 3.1+, Vulkan physical devices, OpenCL runtime, and NNAPI/NPU accelerators.
      * 2. Executes a real GPU compute workload (GLES 3.1 Compute Shader SSBO FMA + Vulkan compute queue when available).
      * 3. Measures true completion time and verifies output readback.
-     * 4. Separately reports GPU utilization monitoring availability and AI GPU inference status.
+     * 4. Separately reports GPU utilization monitoring availability, AI GPU inference status, and NPU LiteRT readiness.
      */
     suspend fun runGpuDiagnosticTest(
         activeEngineId: String,
         nativeLlamaLoaded: Boolean,
-        nativeVulkanActive: Boolean
+        nativeVulkanAvailable: Boolean = false,
+        nativeVulkanActive: Boolean = false,
+        offloadedGpuLayers: Int = 0,
+        totalModelLayers: Int = 0,
+        gpuInferenceVerified: Boolean = false,
+        nativeGpuDeviceName: String? = null
     ): GpuDiagnosticsReport = withContext(Dispatchers.Default) {
-        // 1. Fresh graphics API and physical device enumeration
+        // 1. Fresh graphics API, physical GPU, and NNAPI/NPU enumeration
         val glesInfo = GlesComputeValidator.probeCapabilities().also { cachedGlesInfo = it }
         val vkProbe = NativeGpuProbe.probeVulkan().also { cachedVulkanProbe = it }
         val clProbe = NativeGpuProbe.probeOpenCl().also { cachedOpenClProbe = it }
+        val npuProbe = NativeGpuProbe.probeNpuNnapi().also { cachedNpuProbe = it }
 
         // 2. Run real GPU compute workload (GLES 3.1 Compute Shader SSBO FMA + optional Vulkan compute queue check)
         val glesResult = GlesComputeValidator.runComputeShaderWorkload(elementCount = 65_536)
@@ -133,6 +142,7 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             glEsVersion = glEsVersion,
             vkProbe = vkProbe,
             clProbe = clProbe,
+            npuProbe = npuProbe,
             vulkanFeatureSupported = pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL),
             vulkanFeatureVersion = probeVulkanVersion(pm),
             openClVendorFilePresent = probeOpenClLibraryFile(),
@@ -141,14 +151,24 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             socInfo = socInfo,
             activeEngineId = activeEngineId,
             nativeLlamaLoaded = nativeLlamaLoaded,
-            nativeVulkanActive = nativeVulkanActive
+            nativeVulkanAvailable = nativeVulkanAvailable,
+            nativeVulkanActive = nativeVulkanActive,
+            offloadedGpuLayers = offloadedGpuLayers,
+            totalModelLayers = totalModelLayers,
+            gpuInferenceVerified = gpuInferenceVerified,
+            nativeGpuDeviceName = nativeGpuDeviceName
         )
     }
 
     suspend fun sample(
         activeEngineId: String,
         nativeLlamaLoaded: Boolean,
-        nativeVulkanActive: Boolean
+        nativeVulkanAvailable: Boolean = false,
+        nativeVulkanActive: Boolean = false,
+        offloadedGpuLayers: Int = 0,
+        totalModelLayers: Int = 0,
+        gpuInferenceVerified: Boolean = false,
+        nativeGpuDeviceName: String? = null
     ): HardwareSnapshot = withContext(Dispatchers.IO) {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
@@ -184,6 +204,7 @@ class HardwareDiagnosticsProvider(private val context: Context) {
         val glesInfo = cachedGlesInfo ?: GlesComputeValidator.probeCapabilities().also { cachedGlesInfo = it }
         val vkProbe = cachedVulkanProbe ?: NativeGpuProbe.probeVulkan().also { cachedVulkanProbe = it }
         val clProbe = cachedOpenClProbe ?: NativeGpuProbe.probeOpenCl().also { cachedOpenClProbe = it }
+        val npuProbe = cachedNpuProbe ?: NativeGpuProbe.probeNpuNnapi().also { cachedNpuProbe = it }
         val utilizationReport = GpuUtilizationProbe.probe()
 
         val pm = context.packageManager
@@ -204,6 +225,7 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             glEsVersion = glEsVersion,
             vkProbe = vkProbe,
             clProbe = clProbe,
+            npuProbe = npuProbe,
             vulkanFeatureSupported = vulkanSupported,
             vulkanFeatureVersion = vulkanVersionLabel,
             openClVendorFilePresent = openClFilePresent,
@@ -212,41 +234,47 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             socInfo = socInfo,
             activeEngineId = activeEngineId,
             nativeLlamaLoaded = nativeLlamaLoaded,
-            nativeVulkanActive = nativeVulkanActive
+            nativeVulkanAvailable = nativeVulkanAvailable,
+            nativeVulkanActive = nativeVulkanActive,
+            offloadedGpuLayers = offloadedGpuLayers,
+            totalModelLayers = totalModelLayers,
+            gpuInferenceVerified = gpuInferenceVerified,
+            nativeGpuDeviceName = nativeGpuDeviceName
         )
 
         val isMediaTek = isMediaTekSoc(socInfo)
+        val hasNnapiAccel = npuProbe.devices.any { it.type == "ACCELERATOR" }
         val accelerators = listOf(
+            AcceleratorCapability(
+                id = "LLAMACPP_VULKAN",
+                name = "llama.cpp Vulkan GPU Offload",
+                hardwareDetected = vkProbe.devices.any { it.hasComputeQueue } || vulkanSupported,
+                runtimeIntegrated = nativeLlamaLoaded && nativeVulkanAvailable,
+                isActive = activeEngineId == "LLAMACPP_VULKAN" && nativeLlamaLoaded && (nativeVulkanActive || offloadedGpuLayers > 0),
+                detail = gpuReport.aiInference.backendAssessments
+                    .firstOrNull { it.backendId == "LLAMACPP_VULKAN" }
+                    ?.let { "${it.hardwareReadiness} • ${it.runtimeStatus}" }
+                    ?: "Inactive — requires native Vulkan backend"
+            ),
+            AcceleratorCapability(
+                id = "LLAMACPP_CPU",
+                name = "llama.cpp Native CPU (ARM64 NEON/i8mm)",
+                hardwareDetected = abis.any { it.contains("arm64") || it.contains("x86_64") },
+                runtimeIntegrated = nativeLlamaLoaded,
+                isActive = activeEngineId == "LLAMACPP_CPU" && nativeLlamaLoaded,
+                detail = if (nativeLlamaLoaded) {
+                    "Native libnexora_llama.so loaded ($primaryArch • $cores cores • all GGUF quantizations)"
+                } else {
+                    "Native libnexora_llama.so unavailable in current runtime"
+                }
+            ),
             AcceleratorCapability(
                 id = "CPU_KOTLIN",
                 name = "CPU Fallback (Kotlin GGUF Transformer)",
                 hardwareDetected = true,
                 runtimeIntegrated = true,
                 isActive = activeEngineId == "CPU_KOTLIN",
-                detail = "$primaryArch • $cores logical cores • F32/F16/Q8_0/Q4_0 Llama GGUF"
-            ),
-            AcceleratorCapability(
-                id = "LLAMACPP_CPU",
-                name = "llama.cpp Native CPU (NDK JNI)",
-                hardwareDetected = abis.any { it.contains("arm64") || it.contains("x86_64") },
-                runtimeIntegrated = nativeLlamaLoaded,
-                isActive = activeEngineId == "LLAMACPP_CPU" && nativeLlamaLoaded,
-                detail = if (nativeLlamaLoaded) {
-                    "Native libnexora_llama.so loaded"
-                } else {
-                    "Not bundled in APK — build llama.cpp via Android NDK CMake for ARM64 NEON/i8mm acceleration"
-                }
-            ),
-            AcceleratorCapability(
-                id = "LLAMACPP_VULKAN",
-                name = "llama.cpp Vulkan GPU Offload",
-                hardwareDetected = vkProbe.devices.any { it.hasComputeQueue } || vulkanSupported,
-                runtimeIntegrated = nativeLlamaLoaded && nativeVulkanActive,
-                isActive = activeEngineId == "LLAMACPP_VULKAN" && nativeLlamaLoaded && nativeVulkanActive,
-                detail = gpuReport.aiInference.backendAssessments
-                    .firstOrNull { it.backendId == "LLAMACPP_VULKAN" }
-                    ?.let { "${it.hardwareReadiness} • ${it.runtimeStatus}" }
-                    ?: "Inactive — requires native Vulkan backend"
+                detail = "Last-resort JVM fallback • F32/F16/Q8_0/Q4_0 Llama GGUF"
             ),
             AcceleratorCapability(
                 id = "MLC_OPENCL",
@@ -261,14 +289,11 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             ),
             AcceleratorCapability(
                 id = "MEDIATEK_NPU",
-                name = "LiteRT / MediaTek NeuroPilot NPU",
-                hardwareDetected = isMediaTek,
+                name = "NNAPI / MediaTek NeuroPilot NPU (LiteRT)",
+                hardwareDetected = hasNnapiAccel || isMediaTek || npuProbe.neuroPilotFiles.isNotEmpty(),
                 runtimeIntegrated = false,
                 isActive = false,
-                detail = gpuReport.aiInference.backendAssessments
-                    .firstOrNull { it.backendId == "MEDIATEK_NPU" }
-                    ?.let { "${it.hardwareReadiness} • ${it.runtimeStatus}" }
-                    ?: "Unavailable — unverified NPU delegate"
+                detail = "${gpuReport.npuDiagnostics.summary} • ${gpuReport.npuDiagnostics.litertNote}"
             )
         )
 
@@ -321,6 +346,7 @@ class HardwareDiagnosticsProvider(private val context: Context) {
         glEsVersion: String,
         vkProbe: NativeVulkanProbeResult,
         clProbe: NativeOpenClProbeResult,
+        npuProbe: NativeNpuProbeResult? = null,
         vulkanFeatureSupported: Boolean,
         vulkanFeatureVersion: String?,
         openClVendorFilePresent: Boolean,
@@ -329,7 +355,12 @@ class HardwareDiagnosticsProvider(private val context: Context) {
         socInfo: String,
         activeEngineId: String,
         nativeLlamaLoaded: Boolean,
-        nativeVulkanActive: Boolean
+        nativeVulkanAvailable: Boolean = false,
+        nativeVulkanActive: Boolean = false,
+        offloadedGpuLayers: Int = 0,
+        totalModelLayers: Int = 0,
+        gpuInferenceVerified: Boolean = false,
+        nativeGpuDeviceName: String? = null
     ): GpuDiagnosticsReport = assembleGpuDiagnosticsReport(
         glesInfo = glesInfo,
         glEsVersion = glEsVersion,
@@ -344,7 +375,13 @@ class HardwareDiagnosticsProvider(private val context: Context) {
         activeEngineId = activeEngineId,
         nativeLlamaLoaded = nativeLlamaLoaded,
         nativeVulkanActive = nativeVulkanActive,
-        nativeProbeLoaded = NativeGpuProbe.isNativeLoaded
+        nativeProbeLoaded = NativeGpuProbe.isNativeLoaded,
+        npuProbe = npuProbe,
+        nativeVulkanAvailable = nativeVulkanAvailable,
+        offloadedGpuLayers = offloadedGpuLayers,
+        totalModelLayers = totalModelLayers,
+        gpuInferenceVerified = gpuInferenceVerified,
+        nativeGpuDeviceName = nativeGpuDeviceName
     )
 
     companion object {
@@ -362,7 +399,13 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             activeEngineId: String,
             nativeLlamaLoaded: Boolean,
             nativeVulkanActive: Boolean,
-            nativeProbeLoaded: Boolean
+            nativeProbeLoaded: Boolean,
+            npuProbe: NativeNpuProbeResult? = null,
+            nativeVulkanAvailable: Boolean = nativeVulkanActive,
+            offloadedGpuLayers: Int = 0,
+            totalModelLayers: Int = 0,
+            gpuInferenceVerified: Boolean = false,
+            nativeGpuDeviceName: String? = null
         ): GpuDiagnosticsReport {
         val primaryVk = vkProbe.devices.firstOrNull()
         val renderer = glesInfo.renderer ?: primaryVk?.deviceName
@@ -504,14 +547,83 @@ class HardwareDiagnosticsProvider(private val context: Context) {
         val isMali = renderer?.contains("Mali", ignoreCase = true) == true || primaryVk?.vendorId == 0x13B5
         val isMediaTek = isMediaTekSoc(socInfo)
         val vkLlamaCandidate = primaryVk != null && primaryVk.hasComputeQueue && primaryVk.supports16BitStorage && primaryVk.supportsFp16Int8
+        val gpuOffloadActuallyActive = nativeLlamaLoaded && (nativeVulkanActive || offloadedGpuLayers > 0)
+        val effectiveGpuName = nativeGpuDeviceName ?: primaryVk?.deviceName ?: renderer
+
+        // Build NPU / NNAPI & LiteRT Readiness report honestly from real JNI probe
+        val nnapiDevices = npuProbe?.devices.orEmpty()
+        val acceleratorNames = nnapiDevices
+            .filter { it.type == "ACCELERATOR" }
+            .map { "${it.name} (${it.version}, FL ${it.featureLevel})" }
+        val neuroPilotFiles = npuProbe?.neuroPilotFiles.orEmpty()
+        val neuroPilotAccessible = npuProbe?.neuroPilotAccessible.orEmpty()
+        val litertNote = "NPU acceleration applies to .tflite (LiteRT) models; .gguf models execute on CPU or Vulkan GPU."
+
+        val npuState = when {
+            acceleratorNames.isNotEmpty() -> GpuDiagnosticState.AVAILABLE
+            npuProbe?.nnapiLoaded == true && nnapiDevices.isNotEmpty() -> GpuDiagnosticState.AVAILABLE
+            neuroPilotAccessible.isNotEmpty() -> GpuDiagnosticState.AVAILABLE
+            isMediaTek || neuroPilotFiles.isNotEmpty() -> GpuDiagnosticState.UNAVAILABLE
+            npuProbe == null -> GpuDiagnosticState.NOT_TESTED
+            else -> GpuDiagnosticState.NOT_SUPPORTED
+        }
+
+        val npuSummary = when {
+            acceleratorNames.isNotEmpty() ->
+                "NNAPI NPU detected (${acceleratorNames.size} accelerator${if (acceleratorNames.size == 1) "" else "s"}): ${nnapiDevices.first { it.type == "ACCELERATOR" }.name}"
+            npuProbe?.nnapiLoaded == true && nnapiDevices.isNotEmpty() ->
+                "NNAPI available (${nnapiDevices.size} devices: ${nnapiDevices.joinToString { "${it.name}/${it.type}" }})"
+            neuroPilotAccessible.isNotEmpty() ->
+                "MediaTek Neuron/NeuroPilot library accessible (${neuroPilotAccessible.first()})"
+            neuroPilotFiles.isNotEmpty() ->
+                "MediaTek NeuroPilot vendor libs present on disk, restricted by Android sandbox"
+            isMediaTek ->
+                "MediaTek SoC ($socInfo) — NNAPI accelerator not exposed to app sandbox"
+            npuProbe == null ->
+                "NNAPI / NPU probe pending"
+            else ->
+                npuProbe.nnapiError ?: "No NNAPI NPU accelerator enumerated"
+        }
+
+        val npuDetail = buildString {
+            append(litertNote)
+            append(" ")
+            when {
+                acceleratorNames.isNotEmpty() -> {
+                    append("Android NNAPI enumerated dedicated accelerator(s): ${acceleratorNames.joinToString("; ")}. ")
+                    append("LiteRT (.tflite) delegate is hardware-ready; GGUF models use native llama.cpp CPU/Vulkan instead.")
+                }
+                npuProbe?.nnapiLoaded == true -> {
+                    append("libneuralnetworks.so loaded with ${nnapiDevices.size} device(s) (no dedicated ACCELERATOR type exposed). ")
+                }
+                else -> {
+                    append("NNAPI probe: ${npuProbe?.nnapiError ?: "not executed"}. ")
+                }
+            }
+            if (neuroPilotFiles.isNotEmpty() || neuroPilotAccessible.isNotEmpty()) {
+                append("NeuroPilot vendor files=${neuroPilotFiles.size}, app-accessible=${neuroPilotAccessible.size}.")
+            }
+        }
+
+        val npuDiagnostics = NpuDiagnosticReport(
+            state = npuState,
+            nnapiLibraryLoaded = npuProbe?.nnapiLoaded == true,
+            nnapiDevices = nnapiDevices,
+            acceleratorDeviceNames = acceleratorNames,
+            neuroPilotVendorFiles = neuroPilotFiles,
+            neuroPilotAccessibleLibs = neuroPilotAccessible,
+            litertNote = litertNote,
+            summary = npuSummary,
+            detail = npuDetail
+        )
 
         val assessments = listOf(
             AiGpuBackendAssessment(
                 backendId = "LLAMACPP_VULKAN",
                 displayName = "llama.cpp Vulkan Backend",
                 state = when {
-                    nativeLlamaLoaded && nativeVulkanActive && activeEngineId == "LLAMACPP_VULKAN" -> GpuDiagnosticState.ACTIVE
-                    nativeLlamaLoaded && nativeVulkanActive -> GpuDiagnosticState.AVAILABLE
+                    gpuOffloadActuallyActive -> GpuDiagnosticState.ACTIVE
+                    nativeLlamaLoaded && nativeVulkanAvailable -> GpuDiagnosticState.AVAILABLE
                     vkLlamaCandidate || vulkanFeatureSupported -> GpuDiagnosticState.UNAVAILABLE
                     else -> GpuDiagnosticState.NOT_SUPPORTED
                 },
@@ -520,10 +632,17 @@ class HardwareDiagnosticsProvider(private val context: Context) {
                     vulkanFeatureSupported -> "OS reports ${vulkanFeatureVersion ?: "Vulkan"}; physical extensions require on-device native Vulkan probe"
                     else -> "Device does not expose Vulkan hardware support"
                 },
-                runtimeStatus = if (nativeLlamaLoaded && nativeVulkanActive) {
-                    "Native llama.cpp Vulkan runtime initialized"
-                } else {
-                    "Not bundled in APK — requires compiling ggml-org/llama.cpp with -DGGML_VULKAN=ON and on-device Mali-G615 inference verification"
+                runtimeStatus = when {
+                    gpuOffloadActuallyActive && totalModelLayers > 0 ->
+                        "Active — offloaded $offloadedGpuLayers/$totalModelLayers layers to ${effectiveGpuName ?: "Vulkan GPU"} (verifiedInference=$gpuInferenceVerified)"
+                    gpuOffloadActuallyActive ->
+                        "Active — native llama.cpp Vulkan initialized on ${effectiveGpuName ?: "Vulkan GPU"} (verifiedInference=$gpuInferenceVerified)"
+                    nativeLlamaLoaded && nativeVulkanAvailable ->
+                        "Ready — native libnexora_llama.so compiled with GGML_VULKAN=ON; load a GGUF model with Vulkan GPU backend to offload layers"
+                    nativeLlamaLoaded ->
+                        "libnexora_llama.so loaded (CPU only) — no Vulkan compute device reported by ggml-vulkan"
+                    else ->
+                        "Native libnexora_llama.so not loaded in this runtime"
                 }
             ),
             AiGpuBackendAssessment(
@@ -554,41 +673,67 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             ),
             AiGpuBackendAssessment(
                 backendId = "MEDIATEK_NPU",
-                displayName = "MediaTek NeuroPilot / LiteRT NPU",
-                state = if (isMediaTek) GpuDiagnosticState.NOT_TESTED else GpuDiagnosticState.NOT_SUPPORTED,
-                hardwareReadiness = if (isMediaTek) {
-                    "MediaTek SoC detected ($socInfo); requires verified NeuroPilot SDK / LiteRT NPU delegate on physical Dimensity 8300 Ultra hardware"
-                } else {
-                    "Device SoC ($socInfo) is not a MediaTek NeuroPilot platform"
-                },
-                runtimeStatus = "Not integrated and never simulated; CPU fallback active"
+                displayName = "NNAPI / MediaTek NeuroPilot NPU (LiteRT)",
+                state = npuState,
+                hardwareReadiness = npuSummary,
+                runtimeStatus = "LiteRT (.tflite) NPU delegate readiness only — .gguf models execute on llama.cpp CPU or Vulkan GPU, never simulated on NPU"
             )
         )
 
-        val isAiGpuActive = nativeLlamaLoaded && nativeVulkanActive && activeEngineId == "LLAMACPP_VULKAN"
+        val activeBackendLabel = when {
+            gpuOffloadActuallyActive -> "llama.cpp Vulkan GPU (${effectiveGpuName ?: "Vulkan"})"
+            activeEngineId == "LLAMACPP_CPU" && nativeLlamaLoaded -> "llama.cpp Native CPU (ARM64 NEON/i8mm)"
+            activeEngineId == "LLAMACPP_VULKAN" && nativeLlamaLoaded && nativeVulkanAvailable -> "llama.cpp Vulkan GPU (Ready — no model offloaded yet)"
+            nativeLlamaLoaded -> "llama.cpp Native CPU (ARM64 NEON/i8mm)"
+            else -> "CPU Fallback (Kotlin GGUF Transformer)"
+        }
+
+        val aiInferenceState = when {
+            gpuOffloadActuallyActive -> GpuDiagnosticState.ACTIVE
+            nativeLlamaLoaded && nativeVulkanAvailable -> GpuDiagnosticState.AVAILABLE
+            else -> GpuDiagnosticState.UNAVAILABLE
+        }
+
+        val aiExplanation = when {
+            gpuOffloadActuallyActive && gpuInferenceVerified ->
+                "Verified native llama.cpp Vulkan GPU inference on ${effectiveGpuName ?: "Vulkan GPU"} with $offloadedGpuLayers/${totalModelLayers.coerceAtLeast(offloadedGpuLayers)} layers offloaded."
+            gpuOffloadActuallyActive ->
+                "Native llama.cpp Vulkan initialized with $offloadedGpuLayers/${totalModelLayers.coerceAtLeast(offloadedGpuLayers)} layers offloaded to ${effectiveGpuName ?: "Vulkan GPU"}; send a prompt to verify live GPU token decode."
+            nativeLlamaLoaded && nativeVulkanAvailable ->
+                "Native llama.cpp Vulkan backend is ready on ${effectiveGpuName ?: "Vulkan GPU"}, but no model currently has layers offloaded to GPU. Select Vulkan GPU and load a GGUF model to activate GPU offload."
+            nativeLlamaLoaded ->
+                "Native llama.cpp CPU backend is loaded, but ggml-vulkan reported no usable Vulkan compute device. Inference runs on native ARM64 CPU."
+            else ->
+                "Native libnexora_llama.so is unavailable in this environment; AI inference falls back to the Kotlin CPU engine."
+        }
+
         val aiInference = AiGpuInferenceReport(
-            state = if (isAiGpuActive) GpuDiagnosticState.ACTIVE else GpuDiagnosticState.UNAVAILABLE,
-            activeExecutionBackend = if (isAiGpuActive) "llama.cpp Vulkan GPU" else "CPU Fallback (Kotlin GGUF Transformer)",
-            runtimeInitialized = isAiGpuActive,
-            gpuOffloadActive = isAiGpuActive,
-            offloadedLayers = 0,
-            actualGpuInferenceVerified = isAiGpuActive,
-            explanation = if (isAiGpuActive) {
-                "Verified native GPU inference active on ${renderer ?: "GPU"}."
-            } else {
-                "No native GPU AI inference runtime (llama.cpp Vulkan or MLC OpenCL) is bundled in this build yet. " +
-                    "AI inference currently executes on CPU fallback even though ${renderer ?: "the GPU"} is present."
-            },
+            state = aiInferenceState,
+            activeExecutionBackend = activeBackendLabel,
+            runtimeInitialized = nativeLlamaLoaded && nativeVulkanAvailable,
+            gpuOffloadActive = gpuOffloadActuallyActive,
+            offloadedLayers = offloadedGpuLayers,
+            totalLayers = totalModelLayers,
+            gpuDeviceName = effectiveGpuName,
+            actualGpuInferenceVerified = gpuInferenceVerified,
+            explanation = aiExplanation,
             backendAssessments = assessments
         )
 
         val aiGpuInferenceStatus = GpuStatusItem(
             title = "AI GPU Inference Status",
             state = aiInference.state,
-            summary = if (aiInference.gpuOffloadActive) {
-                "Active (${aiInference.activeExecutionBackend}, ${aiInference.offloadedLayers} layers)"
-            } else {
-                "CPU fallback active • GPU offload not integrated"
+            summary = when {
+                gpuOffloadActuallyActive && totalModelLayers > 0 ->
+                    "Active (${effectiveGpuName ?: "Vulkan"}, $offloadedGpuLayers/$totalModelLayers layers${if (gpuInferenceVerified) " • Verified" else " • Loaded"})"
+                gpuOffloadActuallyActive ->
+                    "Active (${aiInference.activeExecutionBackend})"
+                nativeLlamaLoaded && nativeVulkanAvailable ->
+                    "Vulkan Ready — load a GGUF model with GPU offload enabled"
+                nativeLlamaLoaded ->
+                    "Native llama.cpp CPU active • Vulkan GPU device not available"
+                else ->
+                    "CPU fallback active • native Vulkan runtime unavailable"
             },
             detail = aiInference.explanation
         )
@@ -612,7 +757,8 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             graphicsApiStatus = graphicsApiStatus,
             gpuComputeStatus = gpuComputeStatus,
             aiGpuInferenceStatus = aiGpuInferenceStatus,
-            gpuUtilizationStatus = gpuUtilizationStatus
+            gpuUtilizationStatus = gpuUtilizationStatus,
+            npuDiagnostics = npuDiagnostics
         )
         }
 

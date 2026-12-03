@@ -5,31 +5,53 @@ import kotlinx.coroutines.flow.flowOf
 
 /**
  * Honest backend registry managing replaceable InferenceEngine adapters.
+ * Wires LLAMACPP_CPU and LLAMACPP_VULKAN to real native libnexora_llama.so whenever loaded,
+ * keeping KotlinGgufCpuEngine as a last-resort fallback.
  * Never reports GPU or NPU acceleration as active unless the native runtime confirms it.
  */
 class BackendRegistry {
     val kotlinCpuEngine = KotlinGgufCpuEngine()
 
-    val nativeLlamaLoaded: Boolean = runCatching {
-        System.loadLibrary("nexora_llama")
-        true
-    }.getOrDefault(false)
+    val nativeCapabilities: NativeLlamaCapabilities
+        get() = NativeLlamaBridge.getCapabilities()
 
-    val nativeVulkanActive: Boolean = false
+    val nativeLlamaLoaded: Boolean
+        get() = NativeLlamaBridge.isNativeLoaded && nativeCapabilities.libraryLoaded
 
-    val unavailableAdapters: List<InferenceEngine> = listOf(
+    val nativeVulkanAvailable: Boolean
+        get() = nativeLlamaLoaded && nativeCapabilities.compiledWithVulkan && nativeCapabilities.vulkanDeviceCount > 0
+
+    val nativeLlamaCpuEngine: InferenceEngine = if (NativeLlamaBridge.isNativeLoaded) {
+        NativeLlamaEngine(
+            engineId = "LLAMACPP_CPU",
+            displayName = "llama.cpp Native CPU (ARM64 NEON/i8mm)",
+            forceCpuOnly = true
+        )
+    } else {
         UnavailableBackendAdapter(
             engineId = "LLAMACPP_CPU",
             displayName = "llama.cpp Native CPU (NDK JNI)",
             backendType = "CPU",
-            reason = "Native libnexora_llama.so is not bundled in this build. Compile ggml-org/llama.cpp with Android NDK (ARM64 NEON/i8mm) for K-quant and multi-architecture support."
-        ),
+            reason = "libnexora_llama.so could not load on this ABI (${nativeCapabilities.loadError ?: "unsupported ABI"})."
+        )
+    }
+
+    val nativeLlamaVulkanEngine: InferenceEngine = if (NativeLlamaBridge.isNativeLoaded) {
+        NativeLlamaEngine(
+            engineId = "LLAMACPP_VULKAN",
+            displayName = "llama.cpp Vulkan GPU",
+            forceCpuOnly = false
+        )
+    } else {
         UnavailableBackendAdapter(
             engineId = "LLAMACPP_VULKAN",
-            displayName = "llama.cpp Vulkan GPU (Mali-G615)",
+            displayName = "llama.cpp Vulkan GPU",
             backendType = "VULKAN_GPU",
-            reason = "Requires native llama.cpp compiled with -DGGML_VULKAN=ON and physical Mali-G615 driver validation. Never simulated."
-        ),
+            reason = "libnexora_llama.so could not load on this ABI (${nativeCapabilities.loadError ?: "unsupported ABI"})."
+        )
+    }
+
+    val experimentalAdapters: List<InferenceEngine> = listOf(
         UnavailableBackendAdapter(
             engineId = "MLC_OPENCL",
             displayName = "MLC LLM OpenCL Runtime",
@@ -40,26 +62,87 @@ class BackendRegistry {
             engineId = "MEDIATEK_NPU",
             displayName = "LiteRT / MediaTek NeuroPilot NPU",
             backendType = "NPU",
-            reason = "MediaTek Dimensity 8300 Ultra NeuroPilot NPU delegate is disabled until verified on physical POCO X6 Pro hardware."
+            reason = "NPU/NNAPI acceleration applies to .tflite (LiteRT) models. .gguf LLMs execute on CPU (NEON/i8mm) or Vulkan GPU."
         )
     )
 
     @Volatile
-    var activeEngine: InferenceEngine = kotlinCpuEngine
+    var preferredMode: String = "AUTO"
         private set
 
-    fun allRuntimeInfos(): List<RuntimeInfo> =
-        listOf(kotlinCpuEngine.getRuntimeInfo()) + unavailableAdapters.map { it.getRuntimeInfo() }
+    @Volatile
+    var activeEngine: InferenceEngine = resolveAutoEngine()
+        private set
 
-    fun selectEngine(engineId: String): Result<InferenceEngine> {
-        if (engineId == kotlinCpuEngine.engineId) {
-            activeEngine = kotlinCpuEngine
-            return Result.success(kotlinCpuEngine)
-        }
-        val adapter = unavailableAdapters.firstOrNull { it.engineId == engineId }
-            ?: return Result.failure(IllegalArgumentException("Unknown engine: $engineId"))
-        return Result.failure(IllegalStateException(adapter.getRuntimeInfo().availabilityReason))
+    /**
+     * True only when native llama.cpp Vulkan is compiled, detected a real Vulkan device,
+     * and either is active or has confirmed >0 offloaded GPU layers.
+     */
+    val nativeVulkanActive: Boolean
+        get() = nativeVulkanAvailable && (activeEngine.engineId == "LLAMACPP_VULKAN" || actualOffloadedLayers > 0)
+
+    val actualOffloadedLayers: Int
+        get() = SharedNativeSessionSlot.offloadedGpuLayers
+
+    val actualTotalLayers: Int
+        get() = SharedNativeSessionSlot.totalModelLayers
+
+    val actualGpuInferenceVerified: Boolean
+        get() = SharedNativeSessionSlot.actualGpuInferenceVerified
+
+    val actualGpuDeviceName: String?
+        get() = SharedNativeSessionSlot.gpuDeviceName ?: nativeCapabilities.primaryGpuName
+
+    private fun resolveAutoEngine(): InferenceEngine = when {
+        nativeVulkanAvailable -> nativeLlamaVulkanEngine
+        nativeLlamaLoaded -> nativeLlamaCpuEngine
+        else -> kotlinCpuEngine
     }
+
+    fun allRuntimeInfos(): List<RuntimeInfo> = listOf(
+        nativeLlamaVulkanEngine.getRuntimeInfo(),
+        nativeLlamaCpuEngine.getRuntimeInfo(),
+        kotlinCpuEngine.getRuntimeInfo()
+    ) + experimentalAdapters.map { it.getRuntimeInfo() }
+
+    fun selectBackendMode(mode: String): Result<InferenceEngine> {
+        val normalized = mode.uppercase()
+        preferredMode = normalized
+        return when (normalized) {
+            "AUTO" -> {
+                val chosen = resolveAutoEngine()
+                activeEngine = chosen
+                Result.success(chosen)
+            }
+            "LLAMACPP_VULKAN" -> {
+                if (nativeVulkanAvailable) {
+                    activeEngine = nativeLlamaVulkanEngine
+                    Result.success(nativeLlamaVulkanEngine)
+                } else {
+                    Result.failure(IllegalStateException(nativeLlamaVulkanEngine.getRuntimeInfo().availabilityReason))
+                }
+            }
+            "LLAMACPP_CPU" -> {
+                if (nativeLlamaLoaded) {
+                    activeEngine = nativeLlamaCpuEngine
+                    Result.success(nativeLlamaCpuEngine)
+                } else {
+                    Result.failure(IllegalStateException(nativeLlamaCpuEngine.getRuntimeInfo().availabilityReason))
+                }
+            }
+            "CPU_KOTLIN" -> {
+                activeEngine = kotlinCpuEngine
+                Result.success(kotlinCpuEngine)
+            }
+            else -> {
+                val adapter = experimentalAdapters.firstOrNull { it.engineId == normalized }
+                    ?: return Result.failure(IllegalArgumentException("Unknown engine: $mode"))
+                Result.failure(IllegalStateException(adapter.getRuntimeInfo().availabilityReason))
+            }
+        }
+    }
+
+    fun selectEngine(engineId: String): Result<InferenceEngine> = selectBackendMode(engineId)
 }
 
 private class UnavailableBackendAdapter(

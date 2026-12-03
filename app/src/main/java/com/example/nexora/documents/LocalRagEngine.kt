@@ -7,7 +7,13 @@ import com.example.nexora.data.db.DocumentChunkEntity
 import com.example.nexora.data.db.DocumentEntity
 import com.example.nexora.data.db.EmbeddingEntity
 import com.example.nexora.data.repo.NexoraRepository
+import com.example.nexora.inference.NativeLlamaBridge
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -21,10 +27,19 @@ data class RagHit(
     val score: Float
 )
 
+data class ActiveEmbeddingModelInfo(
+    val modelId: String,
+    val modelName: String,
+    val architecture: String,
+    val dimension: Int,
+    val offloadedGpuLayers: Int,
+    val backendLabel: String
+)
+
 /**
  * Local-first RAG pipeline: document import -> page-preserving text extraction ->
- * overlapping chunking -> deterministic 384d local feature-hashed L2 embeddings ->
- * SQLite/Room cosine similarity retrieval with strict citation grounding.
+ * overlapping chunking -> native llama.cpp GGUF embeddings (when assigned) OR
+ * deterministic 384d local feature-hashed L2 embeddings -> SQLite/Room cosine similarity retrieval.
  */
 class LocalRagEngine(
     private val context: Context,
@@ -36,8 +51,109 @@ class LocalRagEngine(
         private const val MIN_RELEVANCE_SCORE = 0.08f
     }
 
+    private val embedMutex = Mutex()
+    private var nativeEmbedHandle: Long = 0L
+
+    private val _activeEmbeddingModel = MutableStateFlow<ActiveEmbeddingModelInfo?>(null)
+    val activeEmbeddingModel: StateFlow<ActiveEmbeddingModelInfo?> = _activeEmbeddingModel.asStateFlow()
+
     val docsDir: File
         get() = File(context.filesDir, "documents").apply { mkdirs() }
+
+    /**
+     * Loads a local GGUF embedding model (e.g., gemma-embedding, nomic-bert, bert, bge)
+     * in llama.cpp embedding mode for local RAG indexing and semantic retrieval.
+     */
+    suspend fun assignEmbeddingModel(
+        modelId: String,
+        modelName: String,
+        modelPath: String,
+        cpuThreads: Int,
+        gpuLayers: Int = 0
+    ): Result<ActiveEmbeddingModelInfo> = withContext(Dispatchers.IO) {
+        embedMutex.withLock {
+            runCatching {
+                if (!NativeLlamaBridge.isNativeLoaded) {
+                    throw IllegalStateException("Native libnexora_llama.so is unavailable in this runtime")
+                }
+                val file = File(modelPath)
+                if (!file.exists()) {
+                    throw IllegalArgumentException("Embedding GGUF file not found: ${file.name}")
+                }
+
+                if (nativeEmbedHandle != 0L) {
+                    NativeLlamaBridge.unloadModel(nativeEmbedHandle)
+                    nativeEmbedHandle = 0L
+                    _activeEmbeddingModel.value = null
+                }
+
+                val outcome = NativeLlamaBridge.loadModel(
+                    modelPath = file.canonicalPath,
+                    nCtx = 512,
+                    nThreads = cpuThreads.coerceIn(1, 8),
+                    nGpuLayers = gpuLayers,
+                    useMmap = true,
+                    embeddingMode = true
+                )
+                if (!outcome.ok || outcome.handle == 0L) {
+                    throw IllegalStateException(outcome.error ?: "Failed to initialize llama.cpp embedding model")
+                }
+
+                // Quick sanity check that embeddings actually compute cleanly on this GGUF
+                val probeVec = NativeLlamaBridge.computeEmbedding(outcome.handle, "nexora embedding check")
+                if (probeVec == null || probeVec.isEmpty()) {
+                    NativeLlamaBridge.unloadModel(outcome.handle)
+                    throw IllegalStateException("Model loaded but did not produce embedding vectors")
+                }
+
+                nativeEmbedHandle = outcome.handle
+                val backendLabel = if (outcome.offloadedLayers > 0) {
+                    "llama.cpp Vulkan (${outcome.offloadedLayers}/${outcome.totalLayers} layers)"
+                } else {
+                    "llama.cpp Native CPU"
+                }
+                val info = ActiveEmbeddingModelInfo(
+                    modelId = modelId,
+                    modelName = modelName,
+                    architecture = outcome.architecture,
+                    dimension = probeVec.size,
+                    offloadedGpuLayers = outcome.offloadedLayers,
+                    backendLabel = backendLabel
+                )
+                _activeEmbeddingModel.value = info
+                repository.log(
+                    "INFO",
+                    "RAG",
+                    "Assigned native GGUF embedding model '${info.modelName}' (${info.architecture}, ${info.dimension}d, ${info.backendLabel})"
+                )
+                info
+            }
+        }
+    }
+
+    suspend fun clearEmbeddingModel() = withContext(Dispatchers.IO) {
+        embedMutex.withLock {
+            if (nativeEmbedHandle != 0L) {
+                NativeLlamaBridge.unloadModel(nativeEmbedHandle)
+                nativeEmbedHandle = 0L
+            }
+            _activeEmbeddingModel.value = null
+            repository.log("INFO", "RAG", "Reverted Local RAG embeddings to built-in 384d offline embedder")
+        }
+    }
+
+    private suspend fun computeEmbeddingVector(text: String): Pair<String, FloatArray> {
+        val active = _activeEmbeddingModel.value
+        if (active != null) {
+            val vec = embedMutex.withLock {
+                if (nativeEmbedHandle != 0L) NativeLlamaBridge.computeEmbedding(nativeEmbedHandle, text) else null
+            }
+            if (vec != null && vec.isNotEmpty()) {
+                return active.modelId to vec
+            }
+        }
+        return EMBEDDING_MODEL_ID to embedLocal(text)
+    }
 
     private fun safeDocFile(rawName: String): File {
         val sanitized = rawName
@@ -179,14 +295,14 @@ class LocalRagEngine(
                             charCount = piece.length
                         )
                     )
-                    val vec = embedLocal(piece)
+                    val (usedModelId, vec) = computeEmbeddingVector(piece)
                     embeddings.add(
                         EmbeddingEntity(
                             id = UUID.randomUUID().toString(),
                             chunkId = chunkId,
                             collectionId = collection.id,
-                            modelId = EMBEDDING_MODEL_ID,
-                            dimension = EMBEDDING_DIM,
+                            modelId = usedModelId,
+                            dimension = vec.size,
                             vectorBytes = encodeFloatVector(vec),
                             norm = 1.0f
                         )
@@ -232,14 +348,19 @@ class LocalRagEngine(
 
         val chunkById = chunks.associateBy { it.id }
         val embeddings = repository.getEmbeddingsForCollection(collectionId)
-        val queryVec = embedLocal(cleanQuery)
+        val (activeEmbModelId, primaryQueryVec) = computeEmbeddingVector(cleanQuery)
+        val fallbackQueryVec = if (activeEmbModelId == EMBEDDING_MODEL_ID) primaryQueryVec else embedLocal(cleanQuery)
         val queryTerms = tokenizeWords(cleanQuery).toSet()
 
         val scored = ArrayList<RagHit>(embeddings.size)
         for (emb in embeddings) {
             val chunk = chunkById[emb.chunkId] ?: continue
             val vec = decodeFloatVector(emb.vectorBytes, emb.dimension)
-            val cosSim = dot(queryVec, vec)
+            val cosSim = when {
+                emb.modelId == activeEmbModelId && vec.size == primaryQueryVec.size -> dot(primaryQueryVec, vec)
+                emb.modelId == EMBEDDING_MODEL_ID && vec.size == fallbackQueryVec.size -> dot(fallbackQueryVec, vec)
+                else -> 0f
+            }
             // Boost exact keyword overlap cleanly without fabricating matches
             val chunkWords = tokenizeWords(chunk.content).toSet()
             val overlap = if (queryTerms.isNotEmpty()) {

@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.nexora.ui.BadgeTone
+import com.example.nexora.ui.ExecutionBackendControlsCard
 import com.example.nexora.ui.NexoraViewModel
 import com.example.nexora.ui.SectionHeader
 import com.example.nexora.ui.StatusBadge
@@ -43,6 +44,7 @@ import com.example.nexora.ui.WorkstationCard
 fun SettingsScreen(viewModel: NexoraViewModel) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val backends by viewModel.allBackends.collectAsStateWithLifecycle()
+    val runtime by viewModel.runtimeInfo.collectAsStateWithLifecycle()
 
     var tempText by remember { mutableStateOf(prefs.defaultTemperature.toString()) }
     var topPText by remember { mutableStateOf(prefs.defaultTopP.toString()) }
@@ -136,6 +138,18 @@ fun SettingsScreen(viewModel: NexoraViewModel) {
                     }
                 }
             }
+        }
+
+        item {
+            ExecutionBackendControlsCard(
+                preferredBackendMode = prefs.preferredBackendMode,
+                gpuOffloadLayers = prefs.gpuOffloadLayers,
+                runtimeInfo = runtime,
+                nativeLlamaLoaded = viewModel.nativeLlamaLoaded,
+                nativeVulkanAvailable = viewModel.nativeVulkanAvailable,
+                onSelectBackendMode = { viewModel.selectBackendMode(it) },
+                onChangeGpuLayers = { viewModel.setGpuOffloadLayers(it) }
+            )
         }
 
         item {

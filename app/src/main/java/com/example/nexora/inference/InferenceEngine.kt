@@ -5,7 +5,8 @@ import kotlinx.coroutines.flow.Flow
 data class ModelLoadConfig(
     val contextSize: Int = 2048,
     val cpuThreads: Int = 4,
-    val gpuLayers: Int = 0
+    val gpuLayers: Int = 0,
+    val useMmap: Boolean = true
 )
 
 data class GenerationRequest(
@@ -36,7 +37,10 @@ data class RuntimeInfo(
     val loadedQuantization: String?,
     val supportsThinking: Boolean,
     val activeThreads: Int,
-    val contextCapacity: Int
+    val contextCapacity: Int,
+    val offloadedGpuLayers: Int = 0,
+    val totalModelLayers: Int = 0,
+    val gpuDeviceName: String? = null
 )
 
 data class InferenceMetrics(
@@ -50,7 +54,9 @@ data class InferenceMetrics(
     val tokensPerSec: Float? = null,
     val contextUsedTokens: Int = 0,
     val contextCapacityTokens: Int = 0,
-    val backendLabel: String = "CPU"
+    val backendLabel: String = "CPU",
+    val offloadedGpuLayers: Int = 0,
+    val totalModelLayers: Int = 0
 )
 
 data class GenerationResult(

@@ -95,20 +95,42 @@ data class AiGpuBackendAssessment(
     val runtimeStatus: String
 )
 
+data class NnapiDeviceInfo(
+    val name: String,
+    val version: String,
+    val type: String, // "CPU", "GPU", "ACCELERATOR", "OTHER"
+    val featureLevel: Long
+)
+
+data class NpuDiagnosticReport(
+    val state: GpuDiagnosticState,
+    val nnapiLibraryLoaded: Boolean,
+    val nnapiDevices: List<NnapiDeviceInfo>,
+    val acceleratorDeviceNames: List<String>,
+    val neuroPilotVendorFiles: List<String>,
+    val neuroPilotAccessibleLibs: List<String>,
+    val litertNote: String,
+    val summary: String,
+    val detail: String
+)
+
 data class AiGpuInferenceReport(
     val state: GpuDiagnosticState,
     val activeExecutionBackend: String,
     val runtimeInitialized: Boolean,
     val gpuOffloadActive: Boolean,
     val offloadedLayers: Int,
+    val totalLayers: Int = 0,
+    val gpuDeviceName: String? = null,
     val actualGpuInferenceVerified: Boolean,
     val explanation: String,
     val backendAssessments: List<AiGpuBackendAssessment>
 )
 
 /**
- * Separated GPU diagnostics covering GPU Detection, Graphics API Availability,
- * GPU Compute Availability, AI GPU Inference Status, and GPU Utilization Monitoring.
+ * Separated GPU & NPU diagnostics covering GPU Detection, Graphics API Availability,
+ * GPU Compute Availability, AI GPU Inference Status, GPU Utilization Monitoring,
+ * and NPU / NNAPI LiteRT Readiness.
  */
 data class GpuDiagnosticsReport(
     val identification: GpuIdentificationReport,
@@ -119,5 +141,16 @@ data class GpuDiagnosticsReport(
     val graphicsApiStatus: GpuStatusItem,
     val gpuComputeStatus: GpuStatusItem,
     val aiGpuInferenceStatus: GpuStatusItem,
-    val gpuUtilizationStatus: GpuStatusItem
+    val gpuUtilizationStatus: GpuStatusItem,
+    val npuDiagnostics: NpuDiagnosticReport = NpuDiagnosticReport(
+        state = GpuDiagnosticState.NOT_TESTED,
+        nnapiLibraryLoaded = false,
+        nnapiDevices = emptyList(),
+        acceleratorDeviceNames = emptyList(),
+        neuroPilotVendorFiles = emptyList(),
+        neuroPilotAccessibleLibs = emptyList(),
+        litertNote = "NPU acceleration applies to .tflite (LiteRT) models; .gguf models run on CPU or Vulkan GPU.",
+        summary = "NNAPI / NPU probe not yet executed",
+        detail = "Run GPU/Hardware Diagnostics to enumerate Android NNAPI accelerators and vendor NPU libraries."
+    )
 )

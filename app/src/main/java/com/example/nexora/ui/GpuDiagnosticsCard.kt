@@ -66,12 +66,20 @@ fun GpuDiagnosticsPanel(
             return@WorkstationCard
         }
 
+        val npuStatusItem = GpuStatusItem(
+            title = "NPU / NNAPI & LiteRT Readiness",
+            state = report.npuDiagnostics.state,
+            summary = report.npuDiagnostics.summary,
+            detail = report.npuDiagnostics.litertNote
+        )
+
         val items = listOf(
             report.gpuDetectionStatus,
             report.graphicsApiStatus,
             report.gpuComputeStatus,
             report.aiGpuInferenceStatus,
-            report.gpuUtilizationStatus
+            report.gpuUtilizationStatus,
+            npuStatusItem
         )
 
         items.forEachIndexed { idx, item ->
@@ -202,6 +210,14 @@ fun GpuDiagnosticsPanel(
                 )
                 KeyValueRow("Active AI Backend", report.aiInference.activeExecutionBackend)
                 KeyValueRow(
+                    "GPU Offload Layers",
+                    if (report.aiInference.totalLayers > 0) {
+                        "${report.aiInference.offloadedLayers} / ${report.aiInference.totalLayers} layers"
+                    } else {
+                        "${report.aiInference.offloadedLayers} layers (no model loaded)"
+                    }
+                )
+                KeyValueRow(
                     "Init vs Verified GPU",
                     "initialized=${report.aiInference.runtimeInitialized} • gpuInferenceVerified=${report.aiInference.actualGpuInferenceVerified}"
                 )
@@ -232,6 +248,34 @@ fun GpuDiagnosticsPanel(
                         )
                     }
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Text(
+                    text = "D. NPU / NNAPI & LiteRT Readiness",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                val npu = report.npuDiagnostics
+                KeyValueRow("NNAPI Runtime", if (npu.nnapiLibraryLoaded) "libneuralnetworks.so loaded" else "Unavailable")
+                KeyValueRow(
+                    "NNAPI Accelerators",
+                    if (npu.acceleratorDeviceNames.isNotEmpty()) {
+                        npu.acceleratorDeviceNames.joinToString("; ")
+                    } else if (npu.nnapiDevices.isNotEmpty()) {
+                        npu.nnapiDevices.joinToString("; ") { "${it.name} (${it.type})" }
+                    } else {
+                        "None enumerated"
+                    }
+                )
+                KeyValueRow(
+                    "MediaTek NeuroPilot",
+                    "onDisk=${npu.neuroPilotVendorFiles.size} • appAccessible=${npu.neuroPilotAccessibleLibs.size}"
+                )
+                Text(
+                    text = npu.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

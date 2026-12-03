@@ -170,6 +170,13 @@ fun DashboardScreen(
                 )
                 KeyValueRow("Loaded Model", runtime.loadedModelName ?: "None loaded")
                 KeyValueRow("Execution Backend", infMetrics.backendLabel)
+                if (runtime.loadedModelId != null && runtime.totalModelLayers > 0) {
+                    KeyValueRow(
+                        "GPU Offload Layers",
+                        "${runtime.offloadedGpuLayers} / ${runtime.totalModelLayers} layers" +
+                            (runtime.gpuDeviceName?.let { " ($it)" } ?: "")
+                    )
+                }
                 KeyValueRow(
                     "Local API Server",
                     if (server.isRunning) "${server.dashboardUrl} (${server.activeConnections} conn)" else "Stopped (Disabled by default)"

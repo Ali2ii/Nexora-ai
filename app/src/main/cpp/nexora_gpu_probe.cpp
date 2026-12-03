@@ -581,6 +581,144 @@ std::string probeOpenClJson() {
     return json.str();
 }
 
+// Dynamic NNAPI C ABI declarations (API 29+, loaded via dlopen("libneuralnetworks.so"))
+struct ANeuralNetworksDevice;
+typedef int (*pfn_ANeuralNetworks_getDeviceCount)(uint32_t* numDevices);
+typedef int (*pfn_ANeuralNetworks_getDevice)(uint32_t devIndex, ANeuralNetworksDevice** device);
+typedef int (*pfn_ANeuralNetworksDevice_getName)(const ANeuralNetworksDevice* device, const char** name);
+typedef int (*pfn_ANeuralNetworksDevice_getVersion)(const ANeuralNetworksDevice* device, const char** version);
+typedef int (*pfn_ANeuralNetworksDevice_getType)(const ANeuralNetworksDevice* device, int32_t* type);
+typedef int (*pfn_ANeuralNetworksDevice_getFeatureLevel)(const ANeuralNetworksDevice* device, int64_t* featureLevel);
+
+std::string nnapiTypeName(int32_t type) {
+    switch (type) {
+        case 2: return "CPU";
+        case 3: return "GPU";
+        case 4: return "ACCELERATOR"; // NPU / APU / DSP
+        default: return "OTHER";
+    }
+}
+
+std::string probeNpuNnapiJson() {
+    std::ostringstream json;
+
+    // 1. Probe Android NNAPI (libneuralnetworks.so)
+    bool nnapiLoaded = false;
+    std::string nnapiError;
+    struct NnapiDevEntry {
+        std::string name;
+        std::string version;
+        std::string type;
+        int64_t featureLevel;
+    };
+    std::vector<NnapiDevEntry> nnapiDevices;
+
+    void* nnLib = dlopen("libneuralnetworks.so", RTLD_NOW | RTLD_LOCAL);
+    if (!nnLib) {
+        const char* err = dlerror();
+        nnapiError = err ? err : "libneuralnetworks.so unavailable";
+    } else {
+        auto getCount = reinterpret_cast<pfn_ANeuralNetworks_getDeviceCount>(dlsym(nnLib, "ANeuralNetworks_getDeviceCount"));
+        auto getDevice = reinterpret_cast<pfn_ANeuralNetworks_getDevice>(dlsym(nnLib, "ANeuralNetworks_getDevice"));
+        auto getName = reinterpret_cast<pfn_ANeuralNetworksDevice_getName>(dlsym(nnLib, "ANeuralNetworksDevice_getName"));
+        auto getVersion = reinterpret_cast<pfn_ANeuralNetworksDevice_getVersion>(dlsym(nnLib, "ANeuralNetworksDevice_getVersion"));
+        auto getType = reinterpret_cast<pfn_ANeuralNetworksDevice_getType>(dlsym(nnLib, "ANeuralNetworksDevice_getType"));
+        auto getFeatureLevel = reinterpret_cast<pfn_ANeuralNetworksDevice_getFeatureLevel>(dlsym(nnLib, "ANeuralNetworksDevice_getFeatureLevel"));
+
+        if (!getCount || !getDevice || !getName) {
+            nnapiError = "NNAPI device enumeration symbols require Android 10 (API 29+)";
+        } else {
+            nnapiLoaded = true;
+            uint32_t devCount = 0;
+            if (getCount(&devCount) == 0 && devCount > 0) {
+                for (uint32_t i = 0; i < devCount; ++i) {
+                    ANeuralNetworksDevice* dev = nullptr;
+                    if (getDevice(i, &dev) == 0 && dev != nullptr) {
+                        const char* namePtr = nullptr;
+                        const char* verPtr = nullptr;
+                        int32_t dtype = 1;
+                        int64_t featLevel = 0;
+                        getName(dev, &namePtr);
+                        if (getVersion) getVersion(dev, &verPtr);
+                        if (getType) getType(dev, &dtype);
+                        if (getFeatureLevel) getFeatureLevel(dev, &featLevel);
+                        nnapiDevices.push_back({
+                            namePtr ? namePtr : "unknown",
+                            verPtr ? verPtr : "unknown",
+                            nnapiTypeName(dtype),
+                            featLevel
+                        });
+                    }
+                }
+            } else {
+                nnapiError = "ANeuralNetworks_getDeviceCount returned 0 devices";
+            }
+        }
+        dlclose(nnLib);
+    }
+
+    // 2. Probe MediaTek NeuroPilot / Neuron vendor libraries honestly (existence vs dlopen accessibility)
+    const char* neuroPilotCandidates[] = {
+        "/vendor/lib64/libneuron_adapter.so",
+        "/vendor/lib64/libneuron_adapter_mgvi.so",
+        "/vendor/lib64/libneuronusdk_adapter.mtk.so",
+        "/vendor/lib64/libneuropilot_hal_utils.so",
+        "/vendor/lib64/libapuwareutils.mtk.so",
+        "libneuron_adapter.so"
+    };
+
+    std::vector<std::string> foundOnDisk;
+    std::vector<std::string> accessibleLibs;
+    std::string neuroPilotDetail;
+
+    for (const char* path : neuroPilotCandidates) {
+        if (path[0] == '/') {
+            FILE* f = std::fopen(path, "rb");
+            if (f) {
+                std::fclose(f);
+                foundOnDisk.emplace_back(path);
+            }
+        }
+        dlerror();
+        void* handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+        if (handle) {
+            accessibleLibs.emplace_back(path);
+            dlclose(handle);
+        } else {
+            const char* err = dlerror();
+            if (err && neuroPilotDetail.empty() && path[0] == '/') {
+                neuroPilotDetail = err;
+            }
+        }
+    }
+
+    json << "{"
+         << "\"nnapiLoaded\":" << (nnapiLoaded ? "true" : "false") << ","
+         << "\"nnapiError\":\"" << jsonEscape(nnapiError) << "\","
+         << "\"devices\":[";
+    for (size_t i = 0; i < nnapiDevices.size(); ++i) {
+        if (i > 0) json << ",";
+        json << "{"
+             << "\"name\":\"" << jsonEscape(nnapiDevices[i].name) << "\","
+             << "\"version\":\"" << jsonEscape(nnapiDevices[i].version) << "\","
+             << "\"type\":\"" << jsonEscape(nnapiDevices[i].type) << "\","
+             << "\"featureLevel\":" << nnapiDevices[i].featureLevel
+             << "}";
+    }
+    json << "],\"neuroPilotFiles\":[";
+    for (size_t i = 0; i < foundOnDisk.size(); ++i) {
+        if (i > 0) json << ",";
+        json << "\"" << jsonEscape(foundOnDisk[i]) << "\"";
+    }
+    json << "],\"neuroPilotAccessible\":[";
+    for (size_t i = 0; i < accessibleLibs.size(); ++i) {
+        if (i > 0) json << ",";
+        json << "\"" << jsonEscape(accessibleLibs[i]) << "\"";
+    }
+    json << "],\"neuroPilotDetail\":\"" << jsonEscape(neuroPilotDetail) << "\"}";
+    return json.str();
+}
+
 } // namespace
 
 extern "C" {
@@ -600,6 +738,12 @@ Java_com_example_nexora_hardware_NativeGpuProbe_nativeProbeOpenCl(JNIEnv* env, j
 JNIEXPORT jstring JNICALL
 Java_com_example_nexora_hardware_NativeGpuProbe_nativeRunVulkanComputeQueueTest(JNIEnv* env, jobject) {
     std::string res = runVulkanComputeQueueValidationJson();
+    return env->NewStringUTF(res.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_example_nexora_hardware_NativeGpuProbe_nativeProbeNpuNnapi(JNIEnv* env, jobject) {
+    std::string res = probeNpuNnapiJson();
     return env->NewStringUTF(res.c_str());
 }
 

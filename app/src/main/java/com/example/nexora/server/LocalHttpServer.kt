@@ -502,7 +502,12 @@ class LocalHttpServer(
         val hw = hardwareProvider.sample(
             activeEngineId = backendRegistry.activeEngine.engineId,
             nativeLlamaLoaded = backendRegistry.nativeLlamaLoaded,
-            nativeVulkanActive = backendRegistry.nativeVulkanActive
+            nativeVulkanAvailable = backendRegistry.nativeVulkanAvailable,
+            nativeVulkanActive = backendRegistry.nativeVulkanActive,
+            offloadedGpuLayers = backendRegistry.actualOffloadedLayers,
+            totalModelLayers = backendRegistry.actualTotalLayers,
+            gpuInferenceVerified = backendRegistry.actualGpuInferenceVerified,
+            nativeGpuDeviceName = backendRegistry.actualGpuDeviceName
         )
         val inf = backendRegistry.activeEngine.getPerformanceMetrics()
         val json = JSONObject()
@@ -521,6 +526,9 @@ class LocalHttpServer(
             .put("gpu_compute_state", hw.gpuDiagnostics.gpuComputeStatus.state.label)
             .put("ai_gpu_inference_state", hw.gpuDiagnostics.aiGpuInferenceStatus.state.label)
             .put("gpu_utilization_state", hw.gpuDiagnostics.gpuUtilizationStatus.state.label)
+            .put("npu_nnapi_state", hw.gpuDiagnostics.npuDiagnostics.state.label)
+            .put("offloaded_gpu_layers", backendRegistry.actualOffloadedLayers)
+            .put("total_model_layers", backendRegistry.actualTotalLayers)
             .put("gpu_activity_percent", hw.gpuActivityPercent ?: JSONObject.NULL)
             .put("tokens_per_sec", inf.tokensPerSec ?: JSONObject.NULL)
             .put("prompt_tokens_per_sec", inf.promptTokensPerSec ?: JSONObject.NULL)
@@ -546,6 +554,8 @@ class LocalHttpServer(
             .put("backend_type", rt.backendType)
             .put("loaded_model_id", rt.loadedModelId ?: JSONObject.NULL)
             .put("loaded_model_name", rt.loadedModelName ?: JSONObject.NULL)
+            .put("offloaded_gpu_layers", rt.offloadedGpuLayers)
+            .put("total_model_layers", rt.totalModelLayers)
             .put("supports_thinking", rt.supportsThinking)
         writeJson(output, 200, "OK", json)
     }
@@ -559,19 +569,35 @@ class LocalHttpServer(
             return
         }
         val settings = repository.getModelRuntimeSettings(model.id)
+        val requestedGpuLayers = if (json != null && json.has("n_gpu_layers")) {
+            json.optInt("n_gpu_layers", -1)
+        } else {
+            settings?.gpuLayers ?: if (backendRegistry.nativeVulkanAvailable) -1 else 0
+        }
         val res = backendRegistry.activeEngine.loadModel(
             modelId = model.id,
             modelPath = model.filePath,
             config = ModelLoadConfig(
                 contextSize = settings?.contextSize ?: 2048,
                 cpuThreads = settings?.cpuThreads ?: 4,
-                gpuLayers = settings?.gpuLayers ?: 0
+                gpuLayers = requestedGpuLayers,
+                useMmap = true
             )
         )
         res.fold(
             onSuccess = { rt ->
                 repository.markModelLoaded(model.id)
-                writeJson(output, 200, "OK", JSONObject().put("status", "loaded").put("model", rt.loadedModelName))
+                writeJson(
+                    output,
+                    200,
+                    "OK",
+                    JSONObject()
+                        .put("status", "loaded")
+                        .put("model", rt.loadedModelName)
+                        .put("backend", rt.displayName)
+                        .put("offloaded_gpu_layers", rt.offloadedGpuLayers)
+                        .put("total_model_layers", rt.totalModelLayers)
+                )
             },
             onFailure = { err ->
                 writeJson(output, 422, "Unprocessable Entity", JSONObject().put("error", err.message ?: "Load failed"))

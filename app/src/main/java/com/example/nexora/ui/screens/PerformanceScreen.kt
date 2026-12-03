@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.nexora.ui.BadgeTone
+import com.example.nexora.ui.ExecutionBackendControlsCard
 import com.example.nexora.ui.Formatters
 import com.example.nexora.ui.KeyValueRow
 import com.example.nexora.ui.MetricTile
@@ -54,6 +55,7 @@ fun PerformanceScreen(viewModel: NexoraViewModel) {
     val history by viewModel.telemetryHistory.collectAsStateWithLifecycle()
     val metrics by viewModel.inferenceMetrics.collectAsStateWithLifecycle()
     val runtime by viewModel.runtimeInfo.collectAsStateWithLifecycle()
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val benchmarks by viewModel.benchmarks.collectAsStateWithLifecycle()
     val logs by viewModel.recentLogs.collectAsStateWithLifecycle()
     val isRunning by viewModel.isBenchmarkRunning.collectAsStateWithLifecycle()
@@ -111,7 +113,14 @@ fun PerformanceScreen(viewModel: NexoraViewModel) {
                     hw?.gpuDiagnostics?.aiGpuInferenceStatus?.let { "${it.state.label} — ${it.summary}" }
                         ?: Formatters.UNAVAILABLE
                 )
-                KeyValueRow("Loaded Model", runtime.loadedModelName ?: "None")
+                KeyValueRow(
+                    "Loaded Model",
+                    runtime.loadedModelName?.let { name ->
+                        if (runtime.totalModelLayers > 0) {
+                            "$name (${runtime.offloadedGpuLayers}/${runtime.totalModelLayers} GPU layers)"
+                        } else name
+                    } ?: "None"
+                )
 
                 Button(
                     onClick = { viewModel.runLiveBenchmark() },
@@ -123,7 +132,7 @@ fun PerformanceScreen(viewModel: NexoraViewModel) {
                     if (isRunning) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
-                        Text("Running Live CPU Benchmark...")
+                        Text("Running Live ${if (runtime.offloadedGpuLayers > 0) "Vulkan GPU" else "Local"} Benchmark...")
                     } else {
                         Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -134,6 +143,19 @@ fun PerformanceScreen(viewModel: NexoraViewModel) {
                     }
                 }
             }
+        }
+
+        // Execution Backend & GPU Offload Layer Controls
+        item {
+            ExecutionBackendControlsCard(
+                preferredBackendMode = prefs.preferredBackendMode,
+                gpuOffloadLayers = prefs.gpuOffloadLayers,
+                runtimeInfo = runtime,
+                nativeLlamaLoaded = viewModel.nativeLlamaLoaded,
+                nativeVulkanAvailable = viewModel.nativeVulkanAvailable,
+                onSelectBackendMode = { viewModel.selectBackendMode(it) },
+                onChangeGpuLayers = { viewModel.setGpuOffloadLayers(it) }
+            )
         }
 
         // Dedicated GPU Diagnostics & Compute Validation Panel (expanded by default in Performance screen)
