@@ -8,6 +8,10 @@ import com.example.nexora.inference.GgufParser
 import com.example.nexora.inference.GgufTensorInfo
 import com.example.nexora.security.KeystoreCrypto
 import com.example.nexora.server.QrMatrixGenerator
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -34,13 +38,24 @@ class NexoraCoreLogicTest {
     }
 
     @Test
-    fun `document extractor extracts selectable text from minimal PDF stream`() {
+    fun `document extractor extracts selectable text from valid PDF via PDFBox`() {
         val file = File.createTempFile("nexora_pdf_", ".pdf")
         try {
-            val minimalPdf = "%PDF-1.4\n1 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf (Nexora Local PDF Text) Tj ET\nendstream\nendobj\n%%EOF"
-            file.writeBytes(minimalPdf.toByteArray(Charsets.ISO_8859_1))
+            PDDocument().use { doc ->
+                val page = PDPage()
+                doc.addPage(page)
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA, 12f)
+                    cs.newLineAtOffset(40f, 700f)
+                    cs.showText("Nexora Local PDF Text")
+                    cs.endText()
+                }
+                doc.save(file)
+            }
             val res = DocumentExtractor.extract(file, "application/pdf").getOrThrow()
             assertEquals(1, res.pages.size)
+            assertEquals(1, res.pages[0].pageNumber)
             assertTrue(res.pages[0].text.contains("Nexora Local PDF Text"))
         } finally {
             file.delete()
@@ -51,10 +66,19 @@ class NexoraCoreLogicTest {
     fun `document extractor honestly reports scanned image-only PDF without faking OCR`() {
         val file = File.createTempFile("nexora_scanned_", ".pdf")
         try {
-            val emptyPdf = "%PDF-1.4\n1 0 obj\n<< /Length 10 >>\nstream\n0 0 100 re\nendstream\nendobj\n%%EOF"
-            file.writeBytes(emptyPdf.toByteArray(Charsets.ISO_8859_1))
+            PDDocument().use { doc ->
+                val page = PDPage()
+                doc.addPage(page)
+                // Vector/image-only page with no text operators
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.addRect(0f, 0f, 100f, 100f)
+                    cs.stroke()
+                }
+                doc.save(file)
+            }
             val res = DocumentExtractor.extract(file, "application/pdf").getOrThrow()
             assertTrue(res.pages.isEmpty())
+            assertEquals(1, res.totalPageCount)
             assertNotNull(res.warning)
             assertTrue(res.warning!!.contains("OCR", ignoreCase = true))
         } finally {

@@ -31,7 +31,8 @@ data class NativeLlamaCapabilities(
     val primaryGpuName: String?,
     val systemInfo: String,
     val devices: List<NativeLlamaDevice>,
-    val loadError: String? = null
+    val loadError: String? = null,
+    val requiresCoopMatrix: Boolean = false
 )
 
 data class NativeLoadOutcome(
@@ -49,7 +50,8 @@ data class NativeLoadOutcome(
     val hasEncoder: Boolean,
     val hasDecoder: Boolean,
     val supportsThinking: Boolean,
-    val error: String?
+    val error: String?,
+    val vulkanError: Boolean = false
 )
 
 /**
@@ -152,20 +154,31 @@ object NativeLlamaBridge {
                 error = loadErr ?: "Native libnexora_llama.so is unavailable"
             )
         }
-        return parseLoadOutcomeJson(
-            nativeLoadModel(modelPath, nCtx, nThreads, nGpuLayers, useMmap, embeddingMode)
-        )
+        return runCatching {
+            parseLoadOutcomeJson(
+                nativeLoadModel(modelPath, nCtx, nThreads, nGpuLayers, useMmap, embeddingMode)
+            )
+        }.getOrElse { err ->
+            NativeLoadOutcome(
+                ok = false, handle = 0L, loadTimeMs = 0L, architecture = "unknown",
+                modelName = null, quantization = "UNKNOWN", nCtx = 0, nEmbd = 0,
+                totalLayers = 0, offloadedLayers = 0, gpuDeviceName = null,
+                hasEncoder = false, hasDecoder = false, supportsThinking = false,
+                error = err.message ?: err.javaClass.simpleName,
+                vulkanError = nGpuLayers != 0
+            )
+        }
     }
 
     fun unloadModel(handle: Long) {
         if (isNativeLoaded && handle != 0L) {
-            nativeUnloadModel(handle)
+            runCatching { nativeUnloadModel(handle) }
         }
     }
 
     fun cancel(handle: Long) {
         if (isNativeLoaded && handle != 0L) {
-            nativeCancel(handle)
+            runCatching { nativeCancel(handle) }
         }
     }
 
@@ -180,9 +193,14 @@ object NativeLlamaBridge {
         callback: NativeTokenCallback
     ): String {
         if (!isNativeLoaded || handle == 0L) {
-            return """{"ok":false,"error":"Native llama session not loaded"}"""
+            return """{"ok":false,"vulkanError":false,"error":"Native llama session not loaded"}"""
         }
-        return nativeGenerateStream(handle, prompt, systemPrompt, maxTokens, temperature, topP, stopSequences, callback)
+        return runCatching {
+            nativeGenerateStream(handle, prompt, systemPrompt, maxTokens, temperature, topP, stopSequences, callback)
+        }.getOrElse { err ->
+            val msg = (err.message ?: err.javaClass.simpleName).replace("\\", "\\\\").replace("\"", "\\\"")
+            """{"ok":false,"vulkanError":true,"error":"$msg"}"""
+        }
     }
 
     fun computeEmbedding(handle: Long, text: String): FloatArray? {
@@ -210,7 +228,8 @@ object NativeLlamaBridge {
             vulkanDeviceCount = obj.intOrNull("vulkanDeviceCount") ?: 0,
             primaryGpuName = obj.str("primaryGpuName")?.takeIf { it.isNotBlank() },
             systemInfo = obj.str("systemInfo") ?: "",
-            devices = devices
+            devices = devices,
+            requiresCoopMatrix = obj.bool("requiresCoopMatrix")
         )
     }
 
@@ -231,7 +250,8 @@ object NativeLlamaBridge {
             hasEncoder = obj.bool("hasEncoder"),
             hasDecoder = obj.bool("hasDecoder"),
             supportsThinking = obj.bool("supportsThinking"),
-            error = obj.str("error")?.takeIf { it.isNotBlank() }
+            error = obj.str("error")?.takeIf { it.isNotBlank() },
+            vulkanError = obj.bool("vulkanError")
         )
     }
 }
@@ -245,9 +265,11 @@ internal object SharedNativeSessionSlot {
     val activeHandle = AtomicLong(0L)
     @Volatile var ownerEngineId: String? = null
     @Volatile var loadedModelId: String? = null
+    @Volatile var loadedModelPath: String? = null
     @Volatile var loadedModelName: String? = null
     @Volatile var loadedArchitecture: String? = null
     @Volatile var loadedQuantization: String? = null
+    @Volatile var lastLoadConfig: ModelLoadConfig? = null
     @Volatile var supportsThinking: Boolean = false
     @Volatile var activeThreads: Int = 4
     @Volatile var contextCapacity: Int = 2048
@@ -256,6 +278,7 @@ internal object SharedNativeSessionSlot {
     @Volatile var gpuDeviceName: String? = null
     @Volatile var loadTimeMs: Long? = null
     @Volatile var actualGpuInferenceVerified: Boolean = false
+    @Volatile var lastVulkanFallbackError: String? = null
 
     fun releaseLocked() {
         val h = activeHandle.getAndSet(0L)
@@ -264,9 +287,11 @@ internal object SharedNativeSessionSlot {
         }
         ownerEngineId = null
         loadedModelId = null
+        loadedModelPath = null
         loadedModelName = null
         loadedArchitecture = null
         loadedQuantization = null
+        lastLoadConfig = null
         supportsThinking = false
         offloadedGpuLayers = 0
         totalModelLayers = 0
@@ -277,13 +302,50 @@ internal object SharedNativeSessionSlot {
 }
 
 /**
+ * Pure-Kotlin helper coordinating Vulkan GPU load attempts with automatic CPU fallback
+ * so driver/OOM/shader failures on Mali-G615 never crash the app.
+ */
+internal object VulkanCpuFallbackCoordinator {
+    data class LoadWithFallbackResult(
+        val outcome: NativeLoadOutcome,
+        val fellBackToCpu: Boolean,
+        val vulkanError: String?
+    )
+
+    fun loadWithOptionalCpuFallback(
+        requestedGpuLayers: Int,
+        attemptLoad: (gpuLayers: Int) -> NativeLoadOutcome,
+        onVulkanFallback: ((stage: String, vulkanError: String) -> Unit)? = null
+    ): LoadWithFallbackResult {
+        val primary = attemptLoad(requestedGpuLayers)
+        if (primary.ok && primary.handle != 0L) {
+            return LoadWithFallbackResult(outcome = primary, fellBackToCpu = false, vulkanError = null)
+        }
+        if (requestedGpuLayers == 0) {
+            return LoadWithFallbackResult(outcome = primary, fellBackToCpu = false, vulkanError = null)
+        }
+
+        val vkErr = primary.error ?: "Vulkan GPU model load failed (driver/OOM/shader error)"
+        onVulkanFallback?.invoke("model_load", vkErr)
+        val cpuRetry = attemptLoad(0)
+        return LoadWithFallbackResult(
+            outcome = cpuRetry,
+            fellBackToCpu = cpuRetry.ok && cpuRetry.handle != 0L,
+            vulkanError = vkErr
+        )
+    }
+}
+
+/**
  * Real native ggml-org/llama.cpp InferenceEngine supporting ARM64 NEON/dotprod/i8mm CPU
- * and Vulkan GPU offloading (-DGGML_VULKAN=ON).
+ * and Vulkan GPU offloading (-DGGML_VULKAN=ON) without requiring VK_KHR_cooperative_matrix,
+ * with automatic fallback to LLAMACPP_CPU on Vulkan driver/OOM/shader errors.
  */
 class NativeLlamaEngine(
     override val engineId: String,
     override val displayName: String,
-    private val forceCpuOnly: Boolean
+    private val forceCpuOnly: Boolean,
+    private val onVulkanFallback: ((stage: String, vulkanError: String) -> Unit)? = null
 ) : InferenceEngine {
 
     private val cancelRequested = AtomicBoolean(false)
@@ -334,29 +396,45 @@ class NativeLlamaEngine(
                 }
 
                 val threads = config.cpuThreads.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
-                val outcome = NativeLlamaBridge.loadModel(
-                    modelPath = file.canonicalPath,
-                    nCtx = config.contextSize.coerceIn(256, 32768),
-                    nThreads = threads,
-                    nGpuLayers = requestedGpuLayers,
-                    useMmap = config.useMmap,
-                    embeddingMode = false
+                val safeCtx = config.contextSize.coerceIn(256, 32768)
+                val loadResult = VulkanCpuFallbackCoordinator.loadWithOptionalCpuFallback(
+                    requestedGpuLayers = requestedGpuLayers,
+                    attemptLoad = { ngl ->
+                        NativeLlamaBridge.loadModel(
+                            modelPath = file.canonicalPath,
+                            nCtx = safeCtx,
+                            nThreads = threads,
+                            nGpuLayers = ngl,
+                            useMmap = config.useMmap,
+                            embeddingMode = false
+                        )
+                    },
+                    onVulkanFallback = onVulkanFallback
                 )
+                val outcome = loadResult.outcome
 
                 if (!outcome.ok || outcome.handle == 0L) {
-                    throw IllegalStateException(outcome.error ?: "Native llama.cpp failed to load ${file.name}")
+                    val errText = if (loadResult.vulkanError != null) {
+                        "Vulkan failed (${loadResult.vulkanError}) and CPU fallback failed (${outcome.error ?: "unknown"})"
+                    } else {
+                        outcome.error ?: "Native llama.cpp failed to load ${file.name}"
+                    }
+                    throw IllegalStateException(errText)
                 }
 
                 val modelLabel = outcome.modelName ?: file.nameWithoutExtension
-                val actualOffloaded = outcome.offloadedLayers
-                val actualGpuName = outcome.gpuDeviceName
+                val actualOffloaded = if (loadResult.fellBackToCpu) 0 else outcome.offloadedLayers
+                val actualGpuName = if (actualOffloaded > 0) outcome.gpuDeviceName else null
+                val effectiveOwner = if (loadResult.fellBackToCpu) "LLAMACPP_CPU" else engineId
 
                 SharedNativeSessionSlot.activeHandle.set(outcome.handle)
-                SharedNativeSessionSlot.ownerEngineId = engineId
+                SharedNativeSessionSlot.ownerEngineId = effectiveOwner
                 SharedNativeSessionSlot.loadedModelId = modelId
+                SharedNativeSessionSlot.loadedModelPath = file.canonicalPath
                 SharedNativeSessionSlot.loadedModelName = modelLabel
                 SharedNativeSessionSlot.loadedArchitecture = outcome.architecture
                 SharedNativeSessionSlot.loadedQuantization = outcome.quantization
+                SharedNativeSessionSlot.lastLoadConfig = config.copy(gpuLayers = if (loadResult.fellBackToCpu) 0 else requestedGpuLayers)
                 SharedNativeSessionSlot.supportsThinking = outcome.supportsThinking
                 SharedNativeSessionSlot.activeThreads = threads
                 SharedNativeSessionSlot.contextCapacity = outcome.nCtx
@@ -365,8 +443,15 @@ class NativeLlamaEngine(
                 SharedNativeSessionSlot.gpuDeviceName = actualGpuName
                 SharedNativeSessionSlot.loadTimeMs = outcome.loadTimeMs
                 SharedNativeSessionSlot.actualGpuInferenceVerified = false
+                SharedNativeSessionSlot.lastVulkanFallbackError = if (loadResult.fellBackToCpu) loadResult.vulkanError else null
 
-                val backendLabel = buildBackendLabel(actualOffloaded, outcome.totalLayers, actualGpuName, threads)
+                val backendLabel = buildBackendLabel(
+                    offloadedLayers = actualOffloaded,
+                    totalLayers = outcome.totalLayers,
+                    gpuName = actualGpuName,
+                    threads = threads,
+                    fellBackFromVulkan = loadResult.fellBackToCpu
+                )
                 lastMetrics = InferenceMetrics(
                     modelLoadTimeMs = outcome.loadTimeMs,
                     contextCapacityTokens = outcome.nCtx,
@@ -374,7 +459,27 @@ class NativeLlamaEngine(
                     offloadedGpuLayers = actualOffloaded,
                     totalModelLayers = outcome.totalLayers
                 )
-                getRuntimeInfo()
+                if (loadResult.fellBackToCpu) {
+                    RuntimeInfo(
+                        engineId = "LLAMACPP_CPU",
+                        displayName = "llama.cpp Native CPU (Vulkan fallback)",
+                        backendType = "CPU",
+                        isAvailable = true,
+                        availabilityReason = "Automatically fell back to LLAMACPP_CPU after Vulkan error: ${loadResult.vulkanError}",
+                        loadedModelId = modelId,
+                        loadedModelName = modelLabel,
+                        loadedArchitecture = outcome.architecture,
+                        loadedQuantization = outcome.quantization,
+                        supportsThinking = outcome.supportsThinking,
+                        activeThreads = threads,
+                        contextCapacity = outcome.nCtx,
+                        offloadedGpuLayers = 0,
+                        totalModelLayers = outcome.totalLayers,
+                        gpuDeviceName = null
+                    )
+                } else {
+                    getRuntimeInfo()
+                }
             }
         }
     }
@@ -430,6 +535,7 @@ class NativeLlamaEngine(
         cancelRequested.set(false)
         var inThinkingBlock = false
         val thinkEnabled = request.enableThinking && SharedNativeSessionSlot.supportsThinking
+        var emittedTokens = 0
 
         val callback = object : NativeTokenCallback {
             override fun onToken(text: String, tokenId: Int): Boolean {
@@ -443,12 +549,14 @@ class NativeLlamaEngine(
                         return true
                     }
                 }
+                emittedTokens++
                 trySend(GenerationEvent.Token(text = text, tokenId = tokenId, isThinking = inThinkingBlock))
                 return !cancelRequested.get()
             }
         }
 
-        val rawJson = NativeLlamaBridge.generateStream(
+        val hadGpuOffload = SharedNativeSessionSlot.offloadedGpuLayers > 0
+        var rawJson = NativeLlamaBridge.generateStream(
             handle = handle,
             prompt = request.prompt,
             systemPrompt = request.systemPrompt.orEmpty(),
@@ -459,7 +567,80 @@ class NativeLlamaEngine(
             callback = callback
         )
 
-        val obj = MinimalJson.parseObject(rawJson)
+        var obj = MinimalJson.parseObject(rawJson)
+        var fellBackDuringStream = false
+
+        // Safe Vulkan -> LLAMACPP_CPU runtime fallback if GPU decode/shader/OOM fails
+        if (!obj.bool("ok") && (hadGpuOffload || obj.bool("vulkanError"))) {
+            val vulkanErr = obj.str("error") ?: "Vulkan GPU runtime execution failed"
+            onVulkanFallback?.invoke("inference", vulkanErr)
+
+            val savedModelId = SharedNativeSessionSlot.loadedModelId
+            val savedModelPath = SharedNativeSessionSlot.loadedModelPath
+            val savedCfg = SharedNativeSessionSlot.lastLoadConfig
+            if (savedModelId != null && savedModelPath != null && savedCfg != null) {
+                val cpuHandle = SharedNativeSessionSlot.mutex.withLock {
+                    SharedNativeSessionSlot.releaseLocked()
+                    val threads = savedCfg.cpuThreads.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+                    val cpuOutcome = NativeLlamaBridge.loadModel(
+                        modelPath = savedModelPath,
+                        nCtx = savedCfg.contextSize.coerceIn(256, 32768),
+                        nThreads = threads,
+                        nGpuLayers = 0,
+                        useMmap = savedCfg.useMmap,
+                        embeddingMode = false
+                    )
+                    if (cpuOutcome.ok && cpuOutcome.handle != 0L) {
+                        SharedNativeSessionSlot.activeHandle.set(cpuOutcome.handle)
+                        SharedNativeSessionSlot.ownerEngineId = "LLAMACPP_CPU"
+                        SharedNativeSessionSlot.loadedModelId = savedModelId
+                        SharedNativeSessionSlot.loadedModelPath = savedModelPath
+                        SharedNativeSessionSlot.loadedModelName = cpuOutcome.modelName ?: File(savedModelPath).nameWithoutExtension
+                        SharedNativeSessionSlot.loadedArchitecture = cpuOutcome.architecture
+                        SharedNativeSessionSlot.loadedQuantization = cpuOutcome.quantization
+                        SharedNativeSessionSlot.lastLoadConfig = savedCfg.copy(gpuLayers = 0)
+                        SharedNativeSessionSlot.supportsThinking = cpuOutcome.supportsThinking
+                        SharedNativeSessionSlot.activeThreads = threads
+                        SharedNativeSessionSlot.contextCapacity = cpuOutcome.nCtx
+                        SharedNativeSessionSlot.offloadedGpuLayers = 0
+                        SharedNativeSessionSlot.totalModelLayers = cpuOutcome.totalLayers
+                        SharedNativeSessionSlot.gpuDeviceName = null
+                        SharedNativeSessionSlot.loadTimeMs = cpuOutcome.loadTimeMs
+                        SharedNativeSessionSlot.actualGpuInferenceVerified = false
+                        SharedNativeSessionSlot.lastVulkanFallbackError = vulkanErr
+                        cpuOutcome.handle
+                    } else {
+                        0L
+                    }
+                }
+
+                if (cpuHandle != 0L) {
+                    fellBackDuringStream = true
+                    if (emittedTokens > 0) {
+                        trySend(
+                            GenerationEvent.Token(
+                                text = "\n\n[Vulkan GPU error — automatically switched to Native CPU]\n",
+                                tokenId = -1,
+                                isThinking = false
+                            )
+                        )
+                    }
+                    inThinkingBlock = false
+                    rawJson = NativeLlamaBridge.generateStream(
+                        handle = cpuHandle,
+                        prompt = request.prompt,
+                        systemPrompt = request.systemPrompt.orEmpty(),
+                        maxTokens = request.maxTokens.coerceIn(1, 4096),
+                        temperature = request.temperature,
+                        topP = request.topP,
+                        stopSequences = request.stopSequences.toTypedArray(),
+                        callback = callback
+                    )
+                    obj = MinimalJson.parseObject(rawJson)
+                }
+            }
+        }
+
         if (!obj.bool("ok")) {
             trySend(GenerationEvent.Error(obj.str("error") ?: "Native llama.cpp generation error"))
         } else {
@@ -470,9 +651,11 @@ class NativeLlamaEngine(
             val ttftMs = (obj.longOrNull("ttftMs") ?: promptEvalMs).coerceAtLeast(1L)
             val ctxUsed = obj.intOrNull("contextUsed") ?: 0
             val ctxCap = obj.intOrNull("contextCapacity") ?: SharedNativeSessionSlot.contextCapacity
-            val offloaded = obj.intOrNull("offloadedLayers") ?: SharedNativeSessionSlot.offloadedGpuLayers
+            val offloaded = if (fellBackDuringStream) 0 else (obj.intOrNull("offloadedLayers") ?: SharedNativeSessionSlot.offloadedGpuLayers)
             val totalLayers = obj.intOrNull("totalLayers") ?: SharedNativeSessionSlot.totalModelLayers
-            val gpuName = obj.str("gpuDeviceName")?.takeIf { it.isNotBlank() } ?: SharedNativeSessionSlot.gpuDeviceName
+            val gpuName = if (offloaded > 0) {
+                obj.str("gpuDeviceName")?.takeIf { it.isNotBlank() } ?: SharedNativeSessionSlot.gpuDeviceName
+            } else null
             val finishReason = obj.str("finishReason") ?: "stop"
 
             if (offloaded > 0 && genTokens > 0) {
@@ -493,7 +676,13 @@ class NativeLlamaEngine(
                 tokensPerSec = decodeTokPerSec,
                 contextUsedTokens = ctxUsed,
                 contextCapacityTokens = ctxCap,
-                backendLabel = buildBackendLabel(offloaded, totalLayers, gpuName, SharedNativeSessionSlot.activeThreads),
+                backendLabel = buildBackendLabel(
+                    offloadedLayers = offloaded,
+                    totalLayers = totalLayers,
+                    gpuName = gpuName,
+                    threads = SharedNativeSessionSlot.activeThreads,
+                    fellBackFromVulkan = fellBackDuringStream || SharedNativeSessionSlot.lastVulkanFallbackError != null
+                ),
                 offloadedGpuLayers = offloaded,
                 totalModelLayers = totalLayers
             )
@@ -528,7 +717,7 @@ class NativeLlamaEngine(
             !caps.libraryLoaded -> caps.loadError ?: "libnexora_llama.so not loaded on this ABI"
             forceCpuOnly -> "Native llama.cpp ${caps.version} CPU ready (ARM64 NEON/dotprod/i8mm, all GGUF quants & archs)"
             caps.compiledWithVulkan && caps.vulkanDeviceCount > 0 ->
-                "Native llama.cpp ${caps.version} Vulkan GPU ready (${caps.primaryGpuName ?: "${caps.vulkanDeviceCount} device(s)"})"
+                "Native llama.cpp ${caps.version} Vulkan GPU ready (${caps.primaryGpuName ?: "${caps.vulkanDeviceCount} device(s)"}; coopMatrix not required, safe CPU fallback active)"
             else -> "llama.cpp compiled without active Vulkan GPU device on this runtime (${caps.vulkanDeviceCount} Vulkan devices)"
         }
         return RuntimeInfo(
@@ -560,11 +749,14 @@ class NativeLlamaEngine(
         offloadedLayers: Int,
         totalLayers: Int,
         gpuName: String?,
-        threads: Int
+        threads: Int,
+        fellBackFromVulkan: Boolean = false
     ): String {
         return if (offloadedLayers > 0) {
             val gpuShort = gpuName?.take(24) ?: "Vulkan GPU"
             "llama.cpp Vulkan ($gpuShort • $offloadedLayers/$totalLayers layers)"
+        } else if (fellBackFromVulkan) {
+            "llama.cpp CPU (${threads}T • Vulkan fallback)"
         } else {
             "llama.cpp CPU (${threads}T • NEON/i8mm)"
         }

@@ -12,9 +12,11 @@ import com.example.nexora.models.ModelDownloadManager
 import com.example.nexora.models.ModelFileManager
 import com.example.nexora.security.ApiKeyManager
 import com.example.nexora.server.LocalHttpServer
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class NexoraAppContainer(context: Context) {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -22,7 +24,13 @@ class NexoraAppContainer(context: Context) {
     val repository: NexoraRepository = NexoraRepository(database)
     val settingsStore: SettingsStore = SettingsStore(context)
     val hardwareProvider: HardwareDiagnosticsProvider = HardwareDiagnosticsProvider(context)
-    val backendRegistry: BackendRegistry = BackendRegistry()
+    val backendRegistry: BackendRegistry = BackendRegistry(
+        onRuntimeLog = { level, category, message ->
+            appScope.launch {
+                repository.log(level, category, message)
+            }
+        }
+    )
     val modelFileManager: ModelFileManager = ModelFileManager(context, repository)
     val modelDownloadManager: ModelDownloadManager = ModelDownloadManager(repository, modelFileManager, appScope)
     val apiKeyManager: ApiKeyManager = ApiKeyManager(repository)
@@ -43,6 +51,7 @@ class NexoraApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        runCatching { PDFBoxResourceLoader.init(applicationContext) }
         container = NexoraAppContainer(this)
     }
 }

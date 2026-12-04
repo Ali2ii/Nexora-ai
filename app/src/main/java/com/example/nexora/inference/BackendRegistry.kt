@@ -9,7 +9,9 @@ import kotlinx.coroutines.flow.flowOf
  * keeping KotlinGgufCpuEngine as a last-resort fallback.
  * Never reports GPU or NPU acceleration as active unless the native runtime confirms it.
  */
-class BackendRegistry {
+class BackendRegistry(
+    private val onRuntimeLog: ((level: String, category: String, message: String) -> Unit)? = null
+) {
     val kotlinCpuEngine = KotlinGgufCpuEngine()
 
     val nativeCapabilities: NativeLlamaCapabilities
@@ -20,6 +22,10 @@ class BackendRegistry {
 
     val nativeVulkanAvailable: Boolean
         get() = nativeLlamaLoaded && nativeCapabilities.compiledWithVulkan && nativeCapabilities.vulkanDeviceCount > 0
+
+    @Volatile
+    var lastVulkanFallbackReason: String? = null
+        private set
 
     val nativeLlamaCpuEngine: InferenceEngine = if (NativeLlamaBridge.isNativeLoaded) {
         NativeLlamaEngine(
@@ -40,7 +46,10 @@ class BackendRegistry {
         NativeLlamaEngine(
             engineId = "LLAMACPP_VULKAN",
             displayName = "llama.cpp Vulkan GPU",
-            forceCpuOnly = false
+            forceCpuOnly = false,
+            onVulkanFallback = { stage, vulkanError ->
+                handleVulkanFallback(stage, vulkanError)
+            }
         )
     } else {
         UnavailableBackendAdapter(
@@ -56,7 +65,7 @@ class BackendRegistry {
             engineId = "MLC_OPENCL",
             displayName = "MLC LLM OpenCL Runtime",
             backendType = "OPENCL_GPU",
-            reason = "Requires TVM-compiled MLC model artifacts and libOpenCL.so vendor access verification on physical hardware."
+            reason = "Blocked by Android 16 linker policy (use Vulkan GPU instead)"
         ),
         UnavailableBackendAdapter(
             engineId = "MEDIATEK_NPU",
@@ -92,6 +101,22 @@ class BackendRegistry {
 
     val actualGpuDeviceName: String?
         get() = SharedNativeSessionSlot.gpuDeviceName ?: nativeCapabilities.primaryGpuName
+
+    internal fun handleVulkanFallback(stage: String, vulkanError: String) {
+        lastVulkanFallbackReason = vulkanError
+        if (nativeLlamaLoaded) {
+            activeEngine = nativeLlamaCpuEngine
+        }
+        onRuntimeLog?.invoke(
+            "WARN",
+            "VULKAN",
+            "Vulkan GPU $stage failed: $vulkanError — automatically retrying on LLAMACPP_CPU"
+        )
+    }
+
+    fun clearLastVulkanFallback() {
+        lastVulkanFallbackReason = null
+    }
 
     private fun resolveAutoEngine(): InferenceEngine = when {
         nativeVulkanAvailable -> nativeLlamaVulkanEngine

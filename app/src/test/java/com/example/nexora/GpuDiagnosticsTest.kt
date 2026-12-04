@@ -1,5 +1,6 @@
 package com.example.nexora
 
+import com.example.nexora.documents.DocumentExtractor
 import com.example.nexora.hardware.GlesComputeValidator
 import com.example.nexora.hardware.GlesProbeInfo
 import com.example.nexora.hardware.GpuComputeValidationResult
@@ -10,13 +11,21 @@ import com.example.nexora.hardware.HardwareDiagnosticsProvider
 import com.example.nexora.hardware.NativeGpuProbe
 import com.example.nexora.hardware.NativeOpenClProbeResult
 import com.example.nexora.inference.AdvisorySeverity
+import com.example.nexora.inference.BackendRegistry
 import com.example.nexora.inference.GgufParser
 import com.example.nexora.inference.NativeLlamaBridge
+import com.example.nexora.inference.NativeLoadOutcome
+import com.example.nexora.inference.VulkanCpuFallbackCoordinator
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import kotlin.math.abs
 
 class GpuDiagnosticsTest {
@@ -329,5 +338,113 @@ class GpuDiagnosticsTest {
         assertEquals(20, activeVulkanReport.aiInference.offloadedLayers)
         assertEquals(29, activeVulkanReport.aiInference.totalLayers)
         assertTrue(activeVulkanReport.aiGpuInferenceStatus.summary.contains("20/29"))
+    }
+
+    @Test
+    fun `marks MLC_OPENCL as blocked by Android 16 linker policy and logs Vulkan fallback cleanly`() {
+        val logged = mutableListOf<Triple<String, String, String>>()
+        val registry = BackendRegistry(
+            onRuntimeLog = { lvl, cat, msg -> logged.add(Triple(lvl, cat, msg)) }
+        )
+
+        val openClInfo = registry.allRuntimeInfos().first { it.engineId == "MLC_OPENCL" }
+        assertFalse(openClInfo.isAvailable)
+        assertEquals(
+            "Blocked by Android 16 linker policy (use Vulkan GPU instead)",
+            openClInfo.availabilityReason
+        )
+
+        registry.handleVulkanFallback("model_load", "vk::OutOfDeviceMemoryError: Mali-G615 OOM")
+        assertEquals("vk::OutOfDeviceMemoryError: Mali-G615 OOM", registry.lastVulkanFallbackReason)
+        assertEquals(1, logged.size)
+        assertEquals("WARN", logged.first().first)
+        assertEquals("VULKAN", logged.first().second)
+        assertTrue(logged.first().third.contains("vk::OutOfDeviceMemoryError"))
+    }
+
+    @Test
+    fun `automatically falls back to LLAMACPP_CPU when Vulkan GPU load fails`() {
+        val attemptedNgl = mutableListOf<Int>()
+        val fallbackErrors = mutableListOf<Pair<String, String>>()
+
+        val res = VulkanCpuFallbackCoordinator.loadWithOptionalCpuFallback(
+            requestedGpuLayers = 20,
+            attemptLoad = { ngl ->
+                attemptedNgl.add(ngl)
+                if (ngl > 0) {
+                    NativeLoadOutcome(
+                        ok = false, handle = 0L, loadTimeMs = 15L, architecture = "unknown",
+                        modelName = null, quantization = "UNKNOWN", nCtx = 0, nEmbd = 0,
+                        totalLayers = 0, offloadedLayers = 0, gpuDeviceName = null,
+                        hasEncoder = false, hasDecoder = false, supportsThinking = false,
+                        error = "ggml_vulkan: vk::Device::createComputePipelines failed (shader error)",
+                        vulkanError = true
+                    )
+                } else {
+                    NativeLoadOutcome(
+                        ok = true, handle = 12345L, loadTimeMs = 320L, architecture = "qwen2",
+                        modelName = "Qwen2.5-1.5B", quantization = "Q4_K_M", nCtx = 2048, nEmbd = 1536,
+                        totalLayers = 28, offloadedLayers = 0, gpuDeviceName = null,
+                        hasEncoder = false, hasDecoder = true, supportsThinking = false,
+                        error = null, vulkanError = false
+                    )
+                }
+            },
+            onVulkanFallback = { stage, err -> fallbackErrors.add(stage to err) }
+        )
+
+        assertEquals(listOf(20, 0), attemptedNgl)
+        assertTrue(res.fellBackToCpu)
+        assertTrue(res.outcome.ok)
+        assertEquals(0, res.outcome.offloadedLayers)
+        assertEquals(1, fallbackErrors.size)
+        assertEquals("model_load", fallbackErrors.first().first)
+        assertTrue(fallbackErrors.first().second.contains("createComputePipelines"))
+    }
+
+    @Test
+    fun `extracts multi-page PDF via PDFBox preserving page numbers and normalizes Persian Dari Unicode`() {
+        // 1. Verify Persian/Dari Presentation Forms normalize to standard Unicode while preserving ZWNJ
+        val rawPresentationForms = "\uFEB3\uFEFC\uFEE1 \uFEE3\uFBFD\u200C\uFEB7\uFEEE\uFEA9 — کابل و تهران"
+        val normalized = DocumentExtractor.normalizeExtractedUnicode(rawPresentationForms)
+        assertTrue(normalized.contains("سلام"))
+        assertTrue(normalized.contains("می\u200Cشود"))
+        assertTrue(normalized.contains("کابل"))
+
+        // 2. Create a real 2-page PDF with PDFBox and verify DocumentExtractor preserves both pages accurately
+        val tmpPdf = File.createTempFile("nexora_pdfbox_test", ".pdf")
+        try {
+            PDDocument().use { doc ->
+                val p1 = PDPage()
+                doc.addPage(p1)
+                PDPageContentStream(doc, p1).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA, 12f)
+                    cs.newLineAtOffset(50f, 700f)
+                    cs.showText("Nexora Page One Local RAG Verification")
+                    cs.endText()
+                }
+                val p2 = PDPage()
+                doc.addPage(p2)
+                PDPageContentStream(doc, p2).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA, 12f)
+                    cs.newLineAtOffset(50f, 700f)
+                    cs.showText("Nexora Page Two Vulkan Mali Diagnostics")
+                    cs.endText()
+                }
+                doc.save(tmpPdf)
+            }
+
+            val extraction = DocumentExtractor.extract(tmpPdf, "application/pdf").getOrThrow()
+            assertEquals(2, extraction.totalPageCount)
+            assertEquals(2, extraction.pages.size)
+            assertEquals(1, extraction.pages[0].pageNumber)
+            assertTrue(extraction.pages[0].text.contains("Page One"))
+            assertEquals(2, extraction.pages[1].pageNumber)
+            assertTrue(extraction.pages[1].text.contains("Page Two"))
+        } finally {
+            tmpPdf.delete()
+        }
     }
 }

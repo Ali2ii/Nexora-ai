@@ -638,7 +638,7 @@ class HardwareDiagnosticsProvider(private val context: Context) {
                     gpuOffloadActuallyActive ->
                         "Active — native llama.cpp Vulkan initialized on ${effectiveGpuName ?: "Vulkan GPU"} (verifiedInference=$gpuInferenceVerified)"
                     nativeLlamaLoaded && nativeVulkanAvailable ->
-                        "Ready — native libnexora_llama.so compiled with GGML_VULKAN=ON; load a GGUF model with Vulkan GPU backend to offload layers"
+                        "Ready — native libnexora_llama.so compiled with GGML_VULKAN=ON (coopMatrix not required; automatic LLAMACPP_CPU fallback enabled)"
                     nativeLlamaLoaded ->
                         "libnexora_llama.so loaded (CPU only) — no Vulkan compute device reported by ggml-vulkan"
                     else ->
@@ -654,10 +654,10 @@ class HardwareDiagnosticsProvider(private val context: Context) {
                 },
                 hardwareReadiness = when {
                     clProbe.devices.isNotEmpty() -> "OpenCL device accessible: ${clProbe.devices.first().deviceName} (${clProbe.devices.first().deviceVersion})"
-                    openClVendorFilePresent -> "Vendor Mali/OpenCL library exists on disk, but Android 16 app linker namespace blocks dlopen (${clProbe.detail})"
-                    else -> "No accessible OpenCL runtime found (${clProbe.detail})"
+                    openClVendorFilePresent -> "Blocked by Android 16 linker policy (use Vulkan GPU instead) — ${clProbe.detail}"
+                    else -> "Blocked by Android 16 linker policy (use Vulkan GPU instead) — ${clProbe.detail}"
                 },
-                runtimeStatus = "MLC TVM runtime & compiled Mali OpenCL model libraries are not integrated in this APK"
+                runtimeStatus = "Blocked by Android 16 linker policy (use Vulkan GPU instead)"
             ),
             AiGpuBackendAssessment(
                 backendId = "MALI_OPENCL",
@@ -665,11 +665,11 @@ class HardwareDiagnosticsProvider(private val context: Context) {
                 state = if (clProbe.devices.isNotEmpty()) GpuDiagnosticState.NOT_TESTED else GpuDiagnosticState.UNAVAILABLE,
                 hardwareReadiness = if (isMali) {
                     if (clProbe.devices.isNotEmpty()) "Arm Mali OpenCL ICD loaded (${clProbe.devices.first().deviceName})"
-                    else "Arm Mali GPU detected ($renderer), but public OpenCL ICD is not exposed to standard Android 16 apps without vendor public.libraries entry"
+                    else "Arm Mali GPU detected ($renderer), but libOpenCL.so is blocked by Android 16 app linker namespace (use Vulkan GPU instead)"
                 } else {
                     "Non-Mali GPU (${renderer ?: "Unknown"}) or OpenCL inaccessible"
                 },
-                runtimeStatus = "Not used for AI inference; Vulkan is the primary standard Android GPU compute path on Mali-G615"
+                runtimeStatus = "Not used for AI inference; Vulkan GPU is the standard Android compute path on Mali-G615"
             ),
             AiGpuBackendAssessment(
                 backendId = "MEDIATEK_NPU",

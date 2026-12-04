@@ -87,7 +87,8 @@ class LocalRagEngine(
                     _activeEmbeddingModel.value = null
                 }
 
-                val outcome = NativeLlamaBridge.loadModel(
+                var fellBackToCpu = false
+                var outcome = NativeLlamaBridge.loadModel(
                     modelPath = file.canonicalPath,
                     nCtx = 512,
                     nThreads = cpuThreads.coerceIn(1, 8),
@@ -95,29 +96,60 @@ class LocalRagEngine(
                     useMmap = true,
                     embeddingMode = true
                 )
+                if ((!outcome.ok || outcome.handle == 0L) && gpuLayers != 0) {
+                    val vkErr = outcome.error ?: "Vulkan embedding load failed"
+                    repository.log("WARN", "VULKAN", "RAG embedding Vulkan load failed ($vkErr) — retrying on LLAMACPP_CPU")
+                    fellBackToCpu = true
+                    outcome = NativeLlamaBridge.loadModel(
+                        modelPath = file.canonicalPath,
+                        nCtx = 512,
+                        nThreads = cpuThreads.coerceIn(1, 8),
+                        nGpuLayers = 0,
+                        useMmap = true,
+                        embeddingMode = true
+                    )
+                }
                 if (!outcome.ok || outcome.handle == 0L) {
                     throw IllegalStateException(outcome.error ?: "Failed to initialize llama.cpp embedding model")
                 }
 
                 // Quick sanity check that embeddings actually compute cleanly on this GGUF
-                val probeVec = NativeLlamaBridge.computeEmbedding(outcome.handle, "nexora embedding check")
+                var probeVec = NativeLlamaBridge.computeEmbedding(outcome.handle, "nexora embedding check")
+                if ((probeVec == null || probeVec.isEmpty()) && outcome.offloadedLayers > 0) {
+                    repository.log("WARN", "VULKAN", "RAG embedding Vulkan compute failed on probe — retrying on LLAMACPP_CPU")
+                    NativeLlamaBridge.unloadModel(outcome.handle)
+                    fellBackToCpu = true
+                    outcome = NativeLlamaBridge.loadModel(
+                        modelPath = file.canonicalPath,
+                        nCtx = 512,
+                        nThreads = cpuThreads.coerceIn(1, 8),
+                        nGpuLayers = 0,
+                        useMmap = true,
+                        embeddingMode = true
+                    )
+                    if (!outcome.ok || outcome.handle == 0L) {
+                        throw IllegalStateException(outcome.error ?: "CPU fallback failed for embedding model")
+                    }
+                    probeVec = NativeLlamaBridge.computeEmbedding(outcome.handle, "nexora embedding check")
+                }
                 if (probeVec == null || probeVec.isEmpty()) {
                     NativeLlamaBridge.unloadModel(outcome.handle)
                     throw IllegalStateException("Model loaded but did not produce embedding vectors")
                 }
 
                 nativeEmbedHandle = outcome.handle
-                val backendLabel = if (outcome.offloadedLayers > 0) {
-                    "llama.cpp Vulkan (${outcome.offloadedLayers}/${outcome.totalLayers} layers)"
-                } else {
-                    "llama.cpp Native CPU"
+                val effectiveOffloaded = if (fellBackToCpu) 0 else outcome.offloadedLayers
+                val backendLabel = when {
+                    effectiveOffloaded > 0 -> "llama.cpp Vulkan ($effectiveOffloaded/${outcome.totalLayers} layers)"
+                    fellBackToCpu -> "llama.cpp Native CPU (Vulkan fallback)"
+                    else -> "llama.cpp Native CPU"
                 }
                 val info = ActiveEmbeddingModelInfo(
                     modelId = modelId,
                     modelName = modelName,
                     architecture = outcome.architecture,
                     dimension = probeVec.size,
-                    offloadedGpuLayers = outcome.offloadedLayers,
+                    offloadedGpuLayers = effectiveOffloaded,
                     backendLabel = backendLabel
                 )
                 _activeEmbeddingModel.value = info
@@ -250,6 +282,7 @@ class LocalRagEngine(
             val collection = repository.getCollection(collectionId) ?: repository.ensureDefaultCollection()
             val docId = existingDocumentId ?: UUID.randomUUID().toString()
 
+            DocumentExtractor.ensurePdfBoxInitialized(context)
             val extraction = DocumentExtractor.extract(file, mimeType).getOrThrow()
             if (extraction.pages.isEmpty()) {
                 val failedDoc = DocumentEntity(
@@ -435,9 +468,16 @@ class LocalRagEngine(
         return vec
     }
 
-    private fun tokenizeWords(text: String): List<String> =
-        text.lowercase()
-            .split(Regex("[^\\p{L}\\p{N}]+"))
+    internal fun tokenizeWords(text: String): List<String> =
+        DocumentExtractor.normalizeExtractedUnicode(text)
+            .lowercase()
+            // Normalize Arabic/Persian Kaf, Yeh, and remove combining diacritics (tashkeel) for Persian/Dari search accuracy
+            .replace('\u064A', '\u06CC') // Arabic Yeh -> Persian Yeh
+            .replace('\u0649', '\u06CC') // Alef Maksura -> Persian Yeh
+            .replace('\u0643', '\u06A9') // Arabic Kaf -> Persian Kaf
+            .replace(Regex("[\\u064B-\\u065F\\u0670]"), "")
+            .split(Regex("[^\\p{L}\\p{N}\\u200C]+"))
+            .map { it.trim('\u200C') }
             .filter { it.length >= 2 }
 
     private fun fnv1a32(s: String): Int {

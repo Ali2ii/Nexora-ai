@@ -303,6 +303,7 @@ class NexoraViewModel(
                 overrideGpuLayers != null -> overrideGpuLayers
                 else -> prefs.gpuOffloadLayers
             }
+            backendRegistry.clearLastVulkanFallback()
             val result = backendRegistry.activeEngine.loadModel(
                 modelId = model.id,
                 modelPath = model.filePath,
@@ -317,15 +318,23 @@ class NexoraViewModel(
             result.fold(
                 onSuccess = { rt ->
                     repo.markModelLoaded(model.id)
-                    _runtimeInfo.value = rt
+                    val activeRt = backendRegistry.activeEngine.getRuntimeInfo().let {
+                        if (it.loadedModelId != null) it else rt
+                    }
+                    _runtimeInfo.value = activeRt
                     _allBackends.value = backendRegistry.allRuntimeInfos()
                     _inferenceMetrics.value = backendRegistry.activeEngine.getPerformanceMetrics()
                     _hardwareSnapshot.value = sampleCurrentHardware()
-                    val offloadSuffix = if (rt.totalModelLayers > 0) {
-                        " (${rt.offloadedGpuLayers}/${rt.totalModelLayers} GPU layers)"
-                    } else ""
-                    repo.log("INFO", "INFERENCE", "Loaded model '${model.name}' on ${rt.displayName}$offloadSuffix")
-                    postStatus("Loaded ${model.name} on ${rt.displayName}$offloadSuffix")
+                    val fallbackErr = backendRegistry.lastVulkanFallbackReason
+                    if (fallbackErr != null) {
+                        postStatus("Vulkan GPU error — automatically switched to Native CPU (details in Performance Logs)")
+                    } else {
+                        val offloadSuffix = if (activeRt.totalModelLayers > 0) {
+                            " (${activeRt.offloadedGpuLayers}/${activeRt.totalModelLayers} GPU layers)"
+                        } else ""
+                        repo.log("INFO", "INFERENCE", "Loaded model '${model.name}' on ${activeRt.displayName}$offloadSuffix")
+                        postStatus("Loaded ${model.name} on ${activeRt.displayName}$offloadSuffix")
+                    }
                 },
                 onFailure = { e ->
                     repo.log("ERROR", "INFERENCE", "Failed to load '${model.name}': ${e.message}")
