@@ -277,7 +277,7 @@ class KotlinGgufCpuEngine : InferenceEngine {
             loadedArchitecture = m?.meta?.architecture,
             loadedQuantization = m?.meta?.quantizationLabel,
             supportsThinking = m?.meta?.supportsThinking == true,
-            activeThreads = m?.cpuThreads ?: Runtime.getRuntime().availableProcessors().coerceIn(2, 6),
+            activeThreads = m?.cpuThreads ?: 4.coerceAtMost(Runtime.getRuntime().availableProcessors().coerceAtLeast(1)),
             contextCapacity = m?.contextCapacity ?: 2048
         )
     }

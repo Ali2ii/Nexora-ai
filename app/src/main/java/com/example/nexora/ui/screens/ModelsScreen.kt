@@ -158,7 +158,9 @@ fun ModelsScreen(viewModel: NexoraViewModel) {
                 nativeLlamaLoaded = viewModel.nativeLlamaLoaded,
                 nativeVulkanAvailable = viewModel.nativeVulkanAvailable,
                 onSelectBackendMode = { viewModel.selectBackendMode(it) },
-                onChangeGpuLayers = { viewModel.setGpuOffloadLayers(it) }
+                onChangeGpuLayers = { viewModel.setGpuOffloadLayers(it) },
+                isReloading = isModelLoading,
+                onReloadActiveModel = { viewModel.reloadActiveModelWithCurrentSettings() }
             )
         }
 

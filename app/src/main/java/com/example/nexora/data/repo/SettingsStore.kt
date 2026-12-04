@@ -30,6 +30,11 @@ data class WorkstationPreferences(
 
 class SettingsStore(private val context: Context) {
 
+    companion object {
+        /** Targets the 4 big performance cores (e.g. Cortex-A715 on Dimensity 8300 Ultra) without spilling onto efficiency cores. */
+        const val DEFAULT_PERFORMANCE_CPU_THREADS = 4
+    }
+
     private object Keys {
         val DARK_THEME = booleanPreferencesKey("dark_theme")
         val TELEMETRY_INTERVAL_MS = intPreferencesKey("telemetry_interval_ms")
@@ -52,7 +57,8 @@ class SettingsStore(private val context: Context) {
             defaultTopP = prefs[Keys.DEFAULT_TOP_P] ?: 0.9f,
             defaultContextSize = prefs[Keys.DEFAULT_CONTEXT_SIZE] ?: 2048,
             defaultMaxTokens = prefs[Keys.DEFAULT_MAX_TOKENS] ?: 512,
-            defaultCpuThreads = prefs[Keys.DEFAULT_CPU_THREADS] ?: Runtime.getRuntime().availableProcessors().coerceIn(2, 6),
+            defaultCpuThreads = prefs[Keys.DEFAULT_CPU_THREADS]
+                ?: DEFAULT_PERFORMANCE_CPU_THREADS.coerceAtMost(Runtime.getRuntime().availableProcessors().coerceAtLeast(1)),
             defaultSystemPrompt = prefs[Keys.DEFAULT_SYSTEM_PROMPT]
                 ?: "You are Nexora AI, a concise, accurate local assistant running directly on this Android device.",
             strictOfflineMode = prefs[Keys.STRICT_OFFLINE_MODE] ?: false,

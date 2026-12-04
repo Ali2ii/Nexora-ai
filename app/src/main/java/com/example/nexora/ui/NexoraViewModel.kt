@@ -182,8 +182,19 @@ class NexoraViewModel(
             refreshModelsStorage()
         }
         viewModelScope.launch {
+            var initializedDefaults = false
             settingsStore.preferences.collect { prefs ->
                 backendRegistry.selectBackendMode(prefs.preferredBackendMode)
+                if (!initializedDefaults) {
+                    initializedDefaults = true
+                    _chatConfig.value = _chatConfig.value.copy(
+                        temperature = prefs.defaultTemperature,
+                        topP = prefs.defaultTopP,
+                        contextSize = prefs.defaultContextSize,
+                        maxTokens = prefs.defaultMaxTokens,
+                        cpuThreads = prefs.defaultCpuThreads
+                    )
+                }
                 _runtimeInfo.value = backendRegistry.activeEngine.getRuntimeInfo()
                 _allBackends.value = backendRegistry.allRuntimeInfos()
             }
@@ -430,6 +441,31 @@ class NexoraViewModel(
     fun setGpuOffloadLayers(layers: Int) {
         viewModelScope.launch {
             settingsStore.updateGpuOffloadLayers(layers)
+        }
+    }
+
+    /**
+     * Reloads the currently loaded model with the selected backend mode, GPU offload layers
+     * (e.g. 0 = Pure Native CPU, 20 = Hybrid, 32 = Full Vulkan GPU), and CPU thread count.
+     */
+    fun reloadActiveModelWithCurrentSettings(overrideGpuLayers: Int? = null) {
+        val activeId = _runtimeInfo.value.loadedModelId
+        val activeModel = models.value.firstOrNull { it.id == activeId }
+        if (activeModel == null) {
+            postStatus("Load a GGUF model first to apply GPU offload changes.")
+            return
+        }
+        viewModelScope.launch {
+            if (overrideGpuLayers != null) {
+                settingsStore.updateGpuOffloadLayers(overrideGpuLayers)
+            }
+            val effectiveBackend = preferences.value.preferredBackendMode
+            val targetGpuLayers = overrideGpuLayers ?: preferences.value.gpuOffloadLayers
+            loadModel(
+                model = activeModel,
+                overrideBackendId = effectiveBackend,
+                overrideGpuLayers = targetGpuLayers
+            )
         }
     }
 
@@ -808,6 +844,12 @@ class NexoraViewModel(
             val hw = sampleCurrentHardware()
             res.fold(
                 onSuccess = { gen ->
+                    val gpuModeLabel = when {
+                        gen.metrics.offloadedGpuLayers <= 0 -> "0/${gen.metrics.totalModelLayers} GPU (Pure Native CPU)"
+                        gen.metrics.totalModelLayers > 0 && gen.metrics.offloadedGpuLayers >= gen.metrics.totalModelLayers ->
+                            "${gen.metrics.offloadedGpuLayers}/${gen.metrics.totalModelLayers} GPU (Full Vulkan)"
+                        else -> "${gen.metrics.offloadedGpuLayers}/${gen.metrics.totalModelLayers} GPU (Hybrid)"
+                    }
                     val session = BenchmarkSessionEntity(
                         id = UUID.randomUUID().toString(),
                         modelName = rt.loadedModelName ?: "Unknown",
@@ -824,7 +866,7 @@ class NexoraViewModel(
                         deviceTempC = hw.batteryTempC,
                         thermalStatus = hw.thermalStatus,
                         status = "COMPLETED",
-                        notes = "Greedy decode (temp=0.0, max_tokens=32, gpuLayers=${gen.metrics.offloadedGpuLayers})"
+                        notes = "Greedy decode (temp=0.0, max_tokens=32) • $gpuModeLabel • ${rt.activeThreads}T CPU"
                     )
                     repo.insertBenchmark(session)
                     _inferenceMetrics.value = gen.metrics

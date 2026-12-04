@@ -59,6 +59,7 @@ fun PerformanceScreen(viewModel: NexoraViewModel) {
     val benchmarks by viewModel.benchmarks.collectAsStateWithLifecycle()
     val logs by viewModel.recentLogs.collectAsStateWithLifecycle()
     val isRunning by viewModel.isBenchmarkRunning.collectAsStateWithLifecycle()
+    val isModelLoading by viewModel.isModelLoading.collectAsStateWithLifecycle()
     val isGpuDiagRunning by viewModel.isGpuDiagRunning.collectAsStateWithLifecycle()
 
     LazyColumn(
@@ -110,15 +111,20 @@ fun PerformanceScreen(viewModel: NexoraViewModel) {
                 RealTimeTelemetryChart(samples = history)
                 KeyValueRow(
                     "AI GPU Inference",
-                    hw?.gpuDiagnostics?.aiGpuInferenceStatus?.let { "${it.state.label} — ${it.summary}" }
-                        ?: Formatters.UNAVAILABLE
+                    hw?.gpuDiagnostics?.aiGpuInferenceStatus?.let { status ->
+                        if (status.summary.startsWith(status.state.label, ignoreCase = true)) {
+                            status.summary
+                        } else {
+                            "${status.state.label} — ${status.summary}"
+                        }
+                    } ?: Formatters.UNAVAILABLE
                 )
                 KeyValueRow(
                     "Loaded Model",
                     runtime.loadedModelName?.let { name ->
                         if (runtime.totalModelLayers > 0) {
-                            "$name (${runtime.offloadedGpuLayers}/${runtime.totalModelLayers} GPU layers)"
-                        } else name
+                            "$name (${runtime.offloadedGpuLayers}/${runtime.totalModelLayers} GPU • ${runtime.activeThreads}T)"
+                        } else "$name (${runtime.activeThreads}T)"
                     } ?: "None"
                 )
 
@@ -154,7 +160,9 @@ fun PerformanceScreen(viewModel: NexoraViewModel) {
                 nativeLlamaLoaded = viewModel.nativeLlamaLoaded,
                 nativeVulkanAvailable = viewModel.nativeVulkanAvailable,
                 onSelectBackendMode = { viewModel.selectBackendMode(it) },
-                onChangeGpuLayers = { viewModel.setGpuOffloadLayers(it) }
+                onChangeGpuLayers = { viewModel.setGpuOffloadLayers(it) },
+                isReloading = isModelLoading,
+                onReloadActiveModel = { viewModel.reloadActiveModelWithCurrentSettings() }
             )
         }
 
@@ -210,6 +218,9 @@ fun PerformanceScreen(viewModel: NexoraViewModel) {
                     KeyValueRow("Prompt / TTFT", "${Formatters.tokPerSec(session.promptEvalTokPerSec)} • ${Formatters.millis(session.timeToFirstTokenMs)}")
                     KeyValueRow("Duration / Tokens", "${Formatters.millis(session.durationMs)} • ${session.generatedTokens} tok")
                     KeyValueRow("Temp / Thermal", "${Formatters.tempC(session.deviceTempC)} • ${session.thermalStatus}")
+                    session.notes.takeIf { it.isNotBlank() }?.let { note ->
+                        KeyValueRow("Run Config", note)
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,

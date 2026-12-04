@@ -337,6 +337,38 @@ internal object VulkanCpuFallbackCoordinator {
 }
 
 /**
+ * Pure, testable execution configuration rules for NativeLlamaEngine:
+ * - Defaults decode threads to 4 (targeting the 4 Cortex-A715 performance cores on Dimensity 8300 Ultra)
+ * - Strictly honors gpuLayers == 0 (Pure Native CPU) without overriding to -1
+ */
+object NativeLlamaConfigPolicy {
+    const val DEFAULT_DECODE_THREADS = 4
+
+    fun resolveDecodeThreads(configuredThreads: Int, availableProcessors: Int): Int {
+        val maxCores = availableProcessors.coerceAtLeast(1)
+        val requested = if (configuredThreads <= 0) DEFAULT_DECODE_THREADS else configuredThreads
+        return requested.coerceIn(1, maxCores)
+    }
+
+    fun resolveDefaultActiveThreads(availableProcessors: Int): Int {
+        return DEFAULT_DECODE_THREADS.coerceAtMost(availableProcessors.coerceAtLeast(1))
+    }
+
+    fun resolveRequestedGpuLayers(
+        forceCpuOnly: Boolean,
+        configuredGpuLayers: Int,
+        vulkanAvailable: Boolean
+    ): Int {
+        if (forceCpuOnly || !vulkanAvailable) return 0
+        return when {
+            configuredGpuLayers < 0 -> -1
+            configuredGpuLayers == 0 -> 0
+            else -> configuredGpuLayers
+        }
+    }
+}
+
+/**
  * Real native ggml-org/llama.cpp InferenceEngine supporting ARM64 NEON/dotprod/i8mm CPU
  * and Vulkan GPU offloading (-DGGML_VULKAN=ON) without requiring VK_KHR_cooperative_matrix,
  * with automatic fallback to LLAMACPP_CPU on Vulkan driver/OOM/shader errors.
@@ -388,14 +420,16 @@ class NativeLlamaEngine(
                     throw IllegalStateException(caps.loadError ?: "Native libnexora_llama.so not loaded")
                 }
 
-                val requestedGpuLayers = if (forceCpuOnly) {
-                    0
-                } else {
-                    // -1 = offload all layers, 0 = CPU only, >0 = exact layer count
-                    if (config.gpuLayers == 0 && caps.vulkanDeviceCount > 0) -1 else config.gpuLayers
-                }
+                val requestedGpuLayers = NativeLlamaConfigPolicy.resolveRequestedGpuLayers(
+                    forceCpuOnly = forceCpuOnly,
+                    configuredGpuLayers = config.gpuLayers,
+                    vulkanAvailable = caps.vulkanDeviceCount > 0
+                )
 
-                val threads = config.cpuThreads.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+                val threads = NativeLlamaConfigPolicy.resolveDecodeThreads(
+                    configuredThreads = config.cpuThreads,
+                    availableProcessors = Runtime.getRuntime().availableProcessors()
+                )
                 val safeCtx = config.contextSize.coerceIn(256, 32768)
                 val loadResult = VulkanCpuFallbackCoordinator.loadWithOptionalCpuFallback(
                     requestedGpuLayers = requestedGpuLayers,
@@ -581,7 +615,10 @@ class NativeLlamaEngine(
             if (savedModelId != null && savedModelPath != null && savedCfg != null) {
                 val cpuHandle = SharedNativeSessionSlot.mutex.withLock {
                     SharedNativeSessionSlot.releaseLocked()
-                    val threads = savedCfg.cpuThreads.coerceIn(1, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+                    val threads = NativeLlamaConfigPolicy.resolveDecodeThreads(
+                        configuredThreads = savedCfg.cpuThreads,
+                        availableProcessors = Runtime.getRuntime().availableProcessors()
+                    )
                     val cpuOutcome = NativeLlamaBridge.loadModel(
                         modelPath = savedModelPath,
                         nCtx = savedCfg.contextSize.coerceIn(256, 32768),
@@ -731,7 +768,7 @@ class NativeLlamaEngine(
             loadedArchitecture = if (isMine) SharedNativeSessionSlot.loadedArchitecture else null,
             loadedQuantization = if (isMine) SharedNativeSessionSlot.loadedQuantization else null,
             supportsThinking = if (isMine) SharedNativeSessionSlot.supportsThinking else false,
-            activeThreads = if (isMine) SharedNativeSessionSlot.activeThreads else Runtime.getRuntime().availableProcessors().coerceIn(2, 6),
+            activeThreads = if (isMine) SharedNativeSessionSlot.activeThreads else NativeLlamaConfigPolicy.resolveDefaultActiveThreads(Runtime.getRuntime().availableProcessors()),
             contextCapacity = if (isMine) SharedNativeSessionSlot.contextCapacity else 2048,
             offloadedGpuLayers = if (isMine) SharedNativeSessionSlot.offloadedGpuLayers else 0,
             totalModelLayers = if (isMine) SharedNativeSessionSlot.totalModelLayers else 0,
@@ -754,11 +791,13 @@ class NativeLlamaEngine(
     ): String {
         return if (offloadedLayers > 0) {
             val gpuShort = gpuName?.take(24) ?: "Vulkan GPU"
-            "llama.cpp Vulkan ($gpuShort • $offloadedLayers/$totalLayers layers)"
+            val modeTag = if (totalLayers > 0 && offloadedLayers >= totalLayers) "Full GPU" else "Hybrid"
+            "llama.cpp Vulkan ($gpuShort • $offloadedLayers/$totalLayers $modeTag • ${threads}T)"
         } else if (fellBackFromVulkan) {
             "llama.cpp CPU (${threads}T • Vulkan fallback)"
         } else {
-            "llama.cpp CPU (${threads}T • NEON/i8mm)"
+            val layerSuffix = if (totalLayers > 0) " • 0/$totalLayers GPU" else ""
+            "llama.cpp CPU (${threads}T$layerSuffix • NEON/i8mm)"
         }
     }
 }

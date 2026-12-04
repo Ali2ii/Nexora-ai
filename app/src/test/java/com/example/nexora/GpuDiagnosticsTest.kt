@@ -10,10 +10,12 @@ import com.example.nexora.hardware.GpuUtilizationProbe
 import com.example.nexora.hardware.HardwareDiagnosticsProvider
 import com.example.nexora.hardware.NativeGpuProbe
 import com.example.nexora.hardware.NativeOpenClProbeResult
+import com.example.nexora.data.repo.SettingsStore
 import com.example.nexora.inference.AdvisorySeverity
 import com.example.nexora.inference.BackendRegistry
 import com.example.nexora.inference.GgufParser
 import com.example.nexora.inference.NativeLlamaBridge
+import com.example.nexora.inference.NativeLlamaConfigPolicy
 import com.example.nexora.inference.NativeLoadOutcome
 import com.example.nexora.inference.VulkanCpuFallbackCoordinator
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -338,6 +340,26 @@ class GpuDiagnosticsTest {
         assertEquals(20, activeVulkanReport.aiInference.offloadedLayers)
         assertEquals(29, activeVulkanReport.aiInference.totalLayers)
         assertTrue(activeVulkanReport.aiGpuInferenceStatus.summary.contains("20/29"))
+        assertFalse(
+            "AI GPU Inference summary must not repeat 'Active' prefix",
+            activeVulkanReport.aiGpuInferenceStatus.summary.startsWith("Active", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun `defaults decode threads to 4 P-cores and honors 0 vs 20 vs 32 GPU layers strictly`() {
+        assertEquals(4, SettingsStore.DEFAULT_PERFORMANCE_CPU_THREADS)
+        assertEquals(4, NativeLlamaConfigPolicy.resolveDefaultActiveThreads(availableProcessors = 8))
+        assertEquals(4, NativeLlamaConfigPolicy.resolveDecodeThreads(configuredThreads = 0, availableProcessors = 8))
+        assertEquals(4, NativeLlamaConfigPolicy.resolveDecodeThreads(configuredThreads = 4, availableProcessors = 8))
+        assertEquals(2, NativeLlamaConfigPolicy.resolveDefaultActiveThreads(availableProcessors = 2))
+
+        // 0 GPU layers must stay 0 (Pure Native CPU) even when Vulkan GPU is available
+        assertEquals(0, NativeLlamaConfigPolicy.resolveRequestedGpuLayers(forceCpuOnly = false, configuredGpuLayers = 0, vulkanAvailable = true))
+        assertEquals(20, NativeLlamaConfigPolicy.resolveRequestedGpuLayers(forceCpuOnly = false, configuredGpuLayers = 20, vulkanAvailable = true))
+        assertEquals(32, NativeLlamaConfigPolicy.resolveRequestedGpuLayers(forceCpuOnly = false, configuredGpuLayers = 32, vulkanAvailable = true))
+        assertEquals(-1, NativeLlamaConfigPolicy.resolveRequestedGpuLayers(forceCpuOnly = false, configuredGpuLayers = -1, vulkanAvailable = true))
+        assertEquals(0, NativeLlamaConfigPolicy.resolveRequestedGpuLayers(forceCpuOnly = true, configuredGpuLayers = 32, vulkanAvailable = true))
     }
 
     @Test

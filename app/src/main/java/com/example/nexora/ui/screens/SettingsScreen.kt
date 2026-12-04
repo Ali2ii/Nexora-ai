@@ -45,6 +45,7 @@ fun SettingsScreen(viewModel: NexoraViewModel) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val backends by viewModel.allBackends.collectAsStateWithLifecycle()
     val runtime by viewModel.runtimeInfo.collectAsStateWithLifecycle()
+    val isModelLoading by viewModel.isModelLoading.collectAsStateWithLifecycle()
 
     var tempText by remember { mutableStateOf(prefs.defaultTemperature.toString()) }
     var topPText by remember { mutableStateOf(prefs.defaultTopP.toString()) }
@@ -148,7 +149,9 @@ fun SettingsScreen(viewModel: NexoraViewModel) {
                 nativeLlamaLoaded = viewModel.nativeLlamaLoaded,
                 nativeVulkanAvailable = viewModel.nativeVulkanAvailable,
                 onSelectBackendMode = { viewModel.selectBackendMode(it) },
-                onChangeGpuLayers = { viewModel.setGpuOffloadLayers(it) }
+                onChangeGpuLayers = { viewModel.setGpuOffloadLayers(it) },
+                isReloading = isModelLoading,
+                onReloadActiveModel = { viewModel.reloadActiveModelWithCurrentSettings() }
             )
         }
 

@@ -725,9 +725,9 @@ class HardwareDiagnosticsProvider(private val context: Context) {
             state = aiInference.state,
             summary = when {
                 gpuOffloadActuallyActive && totalModelLayers > 0 ->
-                    "Active (${effectiveGpuName ?: "Vulkan"}, $offloadedGpuLayers/$totalModelLayers layers${if (gpuInferenceVerified) " • Verified" else " • Loaded"})"
+                    "${effectiveGpuName ?: "Vulkan"} • $offloadedGpuLayers/$totalModelLayers layers${if (gpuInferenceVerified) " • Verified" else " • Loaded"}"
                 gpuOffloadActuallyActive ->
-                    "Active (${aiInference.activeExecutionBackend})"
+                    aiInference.activeExecutionBackend
                 nativeLlamaLoaded && nativeVulkanAvailable ->
                     "Vulkan Ready — load a GGUF model with GPU offload enabled"
                 nativeLlamaLoaded ->
