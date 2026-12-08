@@ -724,25 +724,25 @@ std::string probeNpuNnapiJson() {
 extern "C" {
 
 JNIEXPORT jstring JNICALL
-Java_com_example_nexora_hardware_NativeGpuProbe_nativeProbeVulkan(JNIEnv* env, jobject) {
+Java_com_nexora_ai_hardware_NativeGpuProbe_nativeProbeVulkan(JNIEnv* env, jobject) {
     std::string res = probeVulkanJson();
     return env->NewStringUTF(res.c_str());
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_nexora_hardware_NativeGpuProbe_nativeProbeOpenCl(JNIEnv* env, jobject) {
+Java_com_nexora_ai_hardware_NativeGpuProbe_nativeProbeOpenCl(JNIEnv* env, jobject) {
     std::string res = probeOpenClJson();
     return env->NewStringUTF(res.c_str());
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_nexora_hardware_NativeGpuProbe_nativeRunVulkanComputeQueueTest(JNIEnv* env, jobject) {
+Java_com_nexora_ai_hardware_NativeGpuProbe_nativeRunVulkanComputeQueueTest(JNIEnv* env, jobject) {
     std::string res = runVulkanComputeQueueValidationJson();
     return env->NewStringUTF(res.c_str());
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_nexora_hardware_NativeGpuProbe_nativeProbeNpuNnapi(JNIEnv* env, jobject) {
+Java_com_nexora_ai_hardware_NativeGpuProbe_nativeProbeNpuNnapi(JNIEnv* env, jobject) {
     std::string res = probeNpuNnapiJson();
     return env->NewStringUTF(res.c_str());
 }

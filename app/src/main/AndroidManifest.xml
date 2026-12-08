@@ -13,7 +13,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
-        android:name=".nexora.NexoraApplication"
+        android:name=".NexoraApplication"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -36,7 +36,7 @@
         </activity>
 
         <service
-            android:name=".nexora.server.LocalAiServerService"
+            android:name=".server.LocalAiServerService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
     </application>

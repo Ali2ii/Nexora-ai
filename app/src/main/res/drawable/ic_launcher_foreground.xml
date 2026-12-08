@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/ic_nexora_neural_foreground_1796241550549"
+        android:drawable="@drawable/ic_nexora_neural_foreground"
         android:gravity="center" />
 </layer-list>

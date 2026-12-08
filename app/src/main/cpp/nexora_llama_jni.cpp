@@ -287,7 +287,7 @@ std::string formatPromptWithTemplate(
 extern "C" {
 
 JNIEXPORT jstring JNICALL
-Java_com_example_nexora_inference_NativeLlamaBridge_nativeGetCapabilities(JNIEnv* env, jobject) {
+Java_com_nexora_ai_inference_NativeLlamaBridge_nativeGetCapabilities(JNIEnv* env, jobject) {
     try {
         ensureBackendInitialized();
 
@@ -353,7 +353,7 @@ Java_com_example_nexora_inference_NativeLlamaBridge_nativeGetCapabilities(JNIEnv
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_nexora_inference_NativeLlamaBridge_nativeLoadModel(
+Java_com_nexora_ai_inference_NativeLlamaBridge_nativeLoadModel(
         JNIEnv* env,
         jobject,
         jstring jModelPath,
@@ -507,7 +507,7 @@ Java_com_example_nexora_inference_NativeLlamaBridge_nativeLoadModel(
 }
 
 JNIEXPORT void JNICALL
-Java_com_example_nexora_inference_NativeLlamaBridge_nativeUnloadModel(JNIEnv*, jobject, jlong handle) {
+Java_com_nexora_ai_inference_NativeLlamaBridge_nativeUnloadModel(JNIEnv*, jobject, jlong handle) {
     if (handle == 0) return;
     auto* session = reinterpret_cast<LlamaSession*>(handle);
     session->cancelFlag.store(true, std::memory_order_relaxed);
@@ -519,14 +519,14 @@ Java_com_example_nexora_inference_NativeLlamaBridge_nativeUnloadModel(JNIEnv*, j
 }
 
 JNIEXPORT void JNICALL
-Java_com_example_nexora_inference_NativeLlamaBridge_nativeCancel(JNIEnv*, jobject, jlong handle) {
+Java_com_nexora_ai_inference_NativeLlamaBridge_nativeCancel(JNIEnv*, jobject, jlong handle) {
     if (handle == 0) return;
     auto* session = reinterpret_cast<LlamaSession*>(handle);
     session->cancelFlag.store(true, std::memory_order_relaxed);
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_example_nexora_inference_NativeLlamaBridge_nativeGenerateStream(
+Java_com_nexora_ai_inference_NativeLlamaBridge_nativeGenerateStream(
         JNIEnv* env,
         jobject,
         jlong handle,
@@ -809,7 +809,7 @@ Java_com_example_nexora_inference_NativeLlamaBridge_nativeGenerateStream(
 }
 
 JNIEXPORT jfloatArray JNICALL
-Java_com_example_nexora_inference_NativeLlamaBridge_nativeComputeEmbedding(
+Java_com_nexora_ai_inference_NativeLlamaBridge_nativeComputeEmbedding(
         JNIEnv* env,
         jobject,
         jlong handle,
