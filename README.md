@@ -87,6 +87,14 @@ Nexora AI **v2.0.0** is actively in design and development — introducing a tac
 - Manage API keys and server settings from the Compose UI.
 - No cloud inference SDK, Firebase, analytics, or telemetry in this release.
 
+## Hardware Optimization & Device Compatibility
+
+- **Primary Tested & Tuned Device:** **POCO X6 Pro** (**MediaTek Dimensity 8300-Ultra** — ARMv9 Cortex-A715/A510 with `NEON + FP16 + dotprod + i8mm` and **Arm Mali-G615 MC6** GPU on Vulkan 1.3.247).
+- **What Is Specifically Tuned:**
+  - `CMakeLists.txt` compiles `llama.cpp` with `-O3` and `-march=armv8.2-a+fp16+dotprod+i8mm` for `arm64-v8a`.
+  - `nexora_llama_jni.cpp` configures Vulkan compute/storage support specifically around **Mali-G615** driver capabilities (avoiding unsupported desktop/NVIDIA `coopmat2` extensions).
+- **Other Devices:** Any `arm64-v8a` Android device using the **Arm Mali-G615** GPU (or compatible ARMv8.2-a+ CPU with `fp16/dotprod/i8mm`) will directly benefit from these optimizations. Other SoCs and GPUs (such as Qualcomm Adreno) have **not been physically tested yet** in `v1.0.0`; if Vulkan offloading fails on an untested driver, Nexora AI automatically and safely falls back to native CPU inference.
+
 ## Build Prerequisites
 
 - **JDK 17+** (CI uses Temurin 17; the project has also been built locally with JDK 21).
