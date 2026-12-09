@@ -3,8 +3,11 @@ package com.nexora.ai.ui
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
@@ -42,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -111,6 +115,8 @@ fun NexoraApp(viewModel: NexoraViewModel) {
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
+        val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        val hideBottomBar = currentDest == NexoraDestination.Chat && isImeVisible
 
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -157,7 +163,7 @@ fun NexoraApp(viewModel: NexoraViewModel) {
                 )
             },
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && !hideBottomBar) {
                     NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                         primaryBottomDestinations.forEach { dest ->
                             val selected = currentDest == dest
@@ -224,7 +230,10 @@ fun NexoraApp(viewModel: NexoraViewModel) {
                 NavHost(
                     navController = navController,
                     startDestination = NexoraDestination.Dashboard.route,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .consumeWindowInsets(innerPadding)
+                        .imePadding()
                 ) {
                     composable(NexoraDestination.Dashboard.route) {
                         DashboardScreen(

@@ -729,6 +729,36 @@ class NexoraViewModel(
         }
     }
 
+    fun attachDocumentToActiveConversation(uri: Uri) {
+        viewModelScope.launch {
+            val convId = _activeConversationId.value ?: repo.createConversation(
+                title = "New Local Session",
+                modelId = _runtimeInfo.value.loadedModelId,
+                systemPrompt = preferences.value.defaultSystemPrompt
+            ).id.also { _activeConversationId.value = it }
+
+            val existingConv = conversations.value.firstOrNull { it.id == convId }
+            val targetColId = existingConv?.collectionId ?: _selectedCollectionId.value.ifBlank { "default_kb" }
+            if (existingConv?.collectionId != targetColId) {
+                repo.updateConversationCollection(convId, targetColId)
+            }
+
+            val res = ragEngine.importAndIndexUri(targetColId, uri)
+            res.fold(
+                onSuccess = { doc ->
+                    postStatus(
+                        if (doc.indexStatus == "INDEXED") {
+                            "Attached '${doc.title}' (${doc.chunkCount} chunks) to RAG"
+                        } else {
+                            doc.errorMessage ?: "Document indexing failed"
+                        }
+                    )
+                },
+                onFailure = { e -> postStatus("Attach failed: ${e.message}") }
+            )
+        }
+    }
+
     fun addLocalTextDocument(title: String, body: String) {
         viewModelScope.launch {
             if (title.isBlank() || body.isBlank()) return@launch
