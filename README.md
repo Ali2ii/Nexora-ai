@@ -39,7 +39,7 @@ Nexora AI **v2.0.0** is actively in design and development — introducing a tac
 
 | LAN Server | Hardware Diagnostics |
 | :---: | :---: |
-| <img src="docs/screenshots/v2-preview/v2-Local%20Server.png" alt="v2 LAN Server" width="260" /> | <img src="docs/screenshots/v2-preview/v2-Diagnostics.png" alt="v2 Diagnostics" width="260" /> |
+| <img src="docs/screenshots/v2-preview/v2-Local-Server.png" alt="v2 LAN Server" width="260" /> | <img src="docs/screenshots/v2-preview/v2-Diagnostics.png" alt="v2 Diagnostics" width="260" /> |
 
 | Settings | Theme Settings |
 | :---: | :---: |
