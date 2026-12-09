@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banners/nexora-v1-cover.png" alt="Nexora AI v1.0.0" width="100%" />
+</p>
+
 # Nexora AI
 
 **A local-first AI workstation for Android.** Nexora AI runs GGUF language models directly on the device, builds an on-device retrieval index over your documents, and exposes an authenticated OpenAI-compatible API to other machines on your local network. Prompts, documents, embeddings, API keys, and inference stay on the phone.
@@ -16,6 +20,30 @@ The v1.0.0 release is a working end-to-end baseline: native and Kotlin inference
 | **UI/UX redesign** | Planned | Full Compose design pass for navigation, onboarding, model management, and diagnostics readability. |
 
 Near-term hardening work also includes broader device coverage, more instrumentation tests, and continued Vulkan/driver compatibility validation. Milestone work is intentionally kept separate from the current release so the baseline stays reviewable.
+
+## What's Next: v2.0.0 Preview
+
+<p align="center">
+  <img src="docs/banners/nexora-v2-coming-cover.png" alt="Nexora AI v2.0.0 — A New Look Is Coming" width="100%" />
+</p>
+
+Nexora AI **v2.0.0** is actively in design and development — introducing a tactile minimal UI/UX redesign, hybrid **GGUF + LiteRT** inference, and a device-aware **Model Store**.
+
+| Dashboard | Chat Workspace |
+| :---: | :---: |
+| <img src="docs/screenshots/v2-preview/v2-Dashboard.png" alt="v2 Dashboard" width="260" /> | <img src="docs/screenshots/v2-preview/v2-Chat.png" alt="v2 Chat" width="260" /> |
+
+| Model Store | Docs & Local RAG |
+| :---: | :---: |
+| <img src="docs/screenshots/v2-preview/v2-Models.png" alt="v2 Model Store" width="260" /> | <img src="docs/screenshots/v2-preview/v2-Docs.png" alt="v2 Docs & RAG" width="260" /> |
+
+| LAN Server | Hardware Diagnostics |
+| :---: | :---: |
+| <img src="docs/screenshots/v2-preview/v2-Local%20Server.png" alt="v2 LAN Server" width="260" /> | <img src="docs/screenshots/v2-preview/v2-Diagnostics.png" alt="v2 Diagnostics" width="260" /> |
+
+| Settings | Theme Settings |
+| :---: | :---: |
+| <img src="docs/screenshots/v2-preview/v2-Settings.png" alt="v2 Settings" width="260" /> | <img src="docs/screenshots/v2-preview/v2-theme-settings.png" alt="v2 Theme Settings" width="260" /> |
 
 ## Core Architecture
 
